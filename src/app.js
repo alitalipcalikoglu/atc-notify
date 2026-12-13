@@ -593,7 +593,12 @@ export class NotifyApi {
       if (sendAt > now + this.config.maxScheduleDays * 86_400_000) return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: `sendAt may be at most ${this.config.maxScheduleDays} days ahead`, details: [{ path: '/sendAt', message: `must be within MAX_SCHEDULE_DAYS (${this.config.maxScheduleDays})` }] } });
       delete payload.sendAt; // stored in its own column, not in the payload
     }
-    if (payload.attachments && !this.config.media) return reply.code(400).send({ error: { code: 'ATTACHMENTS_UNAVAILABLE', message: 'attachments need MEDIA_URL and MEDIA_API_KEY' } });
+    if (payload.attachments) {
+      if (!this.config.media) return reply.code(400).send({ error: { code: 'ATTACHMENTS_UNAVAILABLE', message: 'attachments need MEDIA_URL and MEDIA_API_KEY' } });
+      // Every attachment is read with this instance's one media key, so a caller mails whatever that
+      // key can see: trusted keys only, like transactional mail.
+      if (request.apiKeyRole !== 'readwrite' && request.apiKeyRole !== 'admin') return reply.code(403).send({ error: { code: 'FORBIDDEN', message: 'attachments need a readwrite or admin key' } });
+    }
     if (payload.unsubscribe) {
       if (!this.unsubscribe) return reply.code(400).send({ error: { code: 'UNSUBSCRIBE_UNAVAILABLE', message: 'one-click unsubscribe needs PUBLIC_BASE_URL and UNSUBSCRIBE_SECRET' } });
       if (payload.to.length !== 1 || payload.cc?.length || payload.bcc?.length) return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'unsubscribe links need exactly one "to" and no cc/bcc' } });

@@ -8,7 +8,8 @@ import { Worker } from '../src/worker.js';
 import { API_KEY, emailBody, silentLog, templates, testConfig, testEmailChannel, testPolicy, testPresence, testQueue } from './helpers.js';
 
 const MEDIA = 'https://media.local';
-const config = testConfig({ MEDIA_URL: MEDIA, MEDIA_API_KEY: 'm'.repeat(40), MAX_ATTACHMENT_BYTES: '2048', RECIPIENT_HOURLY_LIMIT: '0' });
+const WRITE_KEY = 'w'.repeat(40);
+const config = testConfig({ NOTIFY_API_KEYS: `test:${API_KEY},writer:${WRITE_KEY}:write`, MEDIA_URL: MEDIA, MEDIA_API_KEY: 'm'.repeat(40), MAX_ATTACHMENT_BYTES: '2048', RECIPIENT_HOURLY_LIMIT: '0' });
 const pdf = Ids.create('fil');
 const png = Ids.create('fil');
 const exe = Ids.create('fil');
@@ -102,6 +103,16 @@ test('attachments: a missing, deleted, disallowed or oversized file fails the me
   const failed = policy.outbox.due(Date.now() + 1, 100).filter((e) => e.type === 'message.failed');
   assert.equal(failed.length, cases.length);
   assert.match(JSON.parse(failed[0].data).lastError ?? '', /ATTACHMENT_UNAVAILABLE/);
+});
+
+test('attachments: readwrite and admin keys only; a write key is refused before anything is read from atc-media', async () => {
+  const before = calls.length;
+  const res = await app.inject({ method: 'POST', url: '/v1/messages', headers: { authorization: `Bearer ${WRITE_KEY}` }, payload: { ...emailBody, attachments: [{ mediaId: pdf }] } });
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.json().error.code, 'FORBIDDEN');
+  assert.equal(calls.length, before, 'no call to atc-media');
+  const plain = await app.inject({ method: 'POST', url: '/v1/messages', headers: { authorization: `Bearer ${WRITE_KEY}` }, payload: emailBody });
+  assert.equal(plain.statusCode, 202, 'the same key still sends mail without attachments');
 });
 
 test('attachments: request validation (id pattern, filename, count), refused without MEDIA_URL, and atc-media being down is also final', async () => {

@@ -8,12 +8,12 @@ On the notify host (the process that runs the worker):
 
 ```
 MEDIA_URL=https://media.internal:3002
-MEDIA_API_KEY=<an atc-media key that may read the callers' files>
+MEDIA_API_KEY=<notify's own non-admin atc-media key>
 MAX_ATTACHMENT_BYTES=10485760
 ATTACHMENT_MIME_TYPES=            # empty = the default list below
 ```
 
-atc-media scopes files by the key that uploaded them: `MEDIA_API_KEY` must be an `admin` key of atc-media, or the one key every caller also uploads with. Default allowed types: `application/pdf`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `text/plain`, `text/csv`, `application/zip`, DOCX and XLSX. `GET /v1/info` lists `attachments` among the capabilities when the peer is configured.
+atc-media scopes files by the key that uploaded them: upload the files meant for mailing with notify's own `MEDIA_API_KEY`. Notify reads every attachment with that one key, so whatever it can see, any `readwrite` or `admin` caller can mail out; `read` and `write` keys get `403 FORBIDDEN` on `attachments`, and the media key must never be an `admin` key. Default allowed types: `application/pdf`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `text/plain`, `text/csv`, `application/zip`, DOCX and XLSX. `GET /v1/info` lists `attachments` among the capabilities when the peer is configured.
 
 ## Send
 
@@ -35,7 +35,7 @@ Any problem with an attachment fails the message for good, never retried, with `
 
 | `lastError` | Cause |
 |---|---|
-| `… media file fil_… not found` | Unknown id, or the key cannot see the owner's files |
+| `… media file fil_… not found` | Unknown id, or the file was uploaded with another media key |
 | `… is deleted` | Soft-deleted in atc-media |
 | `… has type application/x-msdownload, which is not an allowed attachment type` | Not in `ATTACHMENT_MIME_TYPES` |
 | `… exceed the N-byte budget left for this message` | Record says the file is larger than what is left of `MAX_ATTACHMENT_BYTES` |

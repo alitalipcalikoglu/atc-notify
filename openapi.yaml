@@ -151,7 +151,8 @@ paths:
         `sendAt` sends at once.
 
         **Attachments**: `attachments[].mediaId` names files in atc-media, fetched by the worker at
-        send time (needs `MEDIA_URL` + `MEDIA_API_KEY`, else `400 ATTACHMENTS_UNAVAILABLE`). Up to 5
+        send time (needs `MEDIA_URL` + `MEDIA_API_KEY`, else `400 ATTACHMENTS_UNAVAILABLE`; `readwrite`
+        and `admin` keys only, else `403 FORBIDDEN`). Up to 5
         files, `MAX_ATTACHMENT_BYTES` in total (default 10 MiB), MIME types from `ATTACHMENT_MIME_TYPES`.
         A file that is missing, deleted, too large or of another type fails the message for good
         (`lastError` starts with `ATTACHMENT_UNAVAILABLE`), never retried.
