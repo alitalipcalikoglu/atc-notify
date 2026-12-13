@@ -109,17 +109,20 @@ why):
    with sends still in flight'` and falls through to the remaining steps instead of hanging.
 4. `for (const ch of this.channels) ch.close()` — `EmailChannel` closes its pooled SMTP
    connections.
-5. `await this.audit.close()` — stops the flush timer and performs one final `flush()`, using the
-   same retry/backoff as a normal flush.
+5. `await this.audit.drain({ timeoutMs: AUDIT_DRAIN_MS })` — stops the flush timer and keeps
+   delivering the buffered audit events with the normal backoff until the buffer is empty or the
+   budget (default 5 000 ms) is spent; then `await this.audit.close()` — one last request per batch
+   still pending, no backoff. Events that still fail are lost (buffered mode) and logged once.
 6. `this.db.close()`.
 
 **Before Stage 6** step 5 (audit flush) was step 2, running *before* the worker drained — see
 `atc-scheduler`'s identical fix for the general reasoning (a message finishing during drain and
 needing to record an audit event could queue it into an already-flushed, already-stopped buffer).
 
-On success: `process.exit(0)`. Force-exit timeout: a `setTimeout(...).unref()` set to
-`callCeilingMs + 10_000`, where `callCeilingMs = EmailChannel.SMTP_WORST_CASE_MS` — `50_000 +
-10_000 = 60_000` ms. The worker's
+On success: `process.exit(0)`; an unhandled rejection runs the same steps and exits 1. Force-exit
+timeout: a `setTimeout(...).unref()` set to `callCeilingMs + AUDIT_DRAIN_MS + 10_000`, where
+`callCeilingMs = EmailChannel.SMTP_WORST_CASE_MS` — `50_000 + 5_000 + 10_000 = 65_000` ms by default
+(`test/shutdown.test.js` checks that PM2's `kill_timeout` stays above it). The worker's
 own `drainMs` (previous step) uses the same `callCeilingMs`, plus a smaller margin:
 `callCeilingMs + 5_000` — `55_000` ms — so the drain timeout always fires first and the
 remaining shutdown steps (channel close, audit flush, DB close) get a chance to run before the
@@ -136,9 +139,10 @@ legitimately take, so `callCeilingMs` replaces `lockTtlMs` as the basis for both
 `drainMs` and `forceExitMs`.
 
 Comparison with PM2: `atc-notify/ecosystem.config.cjs` sets `kill_timeout: 80000` (80 s).
-`80_000 = SMTP_WORST_CASE_MS (50_000) + 10_000 (force-exit margin) = 60_000`, plus `20_000`
-headroom — comfortably above the force-exit timer. The SMTP timeouts are hardcoded, so no
-environment setting can push the force-exit timer past it.
+`80_000 = SMTP_WORST_CASE_MS (50_000) + AUDIT_DRAIN_MS (5_000) + 10_000 (force-exit margin) = 65_000`,
+plus `15_000` headroom — comfortably above the force-exit timer. The SMTP timeouts are hardcoded;
+the one environment setting in the sum, `AUDIT_DRAIN_MS`, must stay below 15 000 ms unless
+`kill_timeout` is raised with it.
 
 The five numbers that matter for notify's shutdown, in the same relationship as `atc-scheduler` and
 `atc-webhook-out`: worker drain timeout (`drainMs = callCeilingMs + 5_000`); the external call's own

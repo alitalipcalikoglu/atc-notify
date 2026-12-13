@@ -47,8 +47,10 @@ test('Config: externalCallCeiling < drainMs < forceExitMs (Stage 6.2)', () => {
   const callCeilingMs = EmailChannel.SMTP_WORST_CASE_MS;
   const { drainMs, forceExitMs } = c.shutdownTimers(callCeilingMs);
   assert.equal(drainMs, callCeilingMs + 5_000);
-  assert.equal(forceExitMs, callCeilingMs + 10_000);
+  assert.equal(forceExitMs, callCeilingMs + c.auditDrainMs + 10_000);
+  assert.equal(c.auditDrainMs, 5_000);
   assert.ok(callCeilingMs < drainMs && drainMs < forceExitMs);
+  assert.equal(loadConfig({ ...fullEnv(), AUDIT_DRAIN_MS: '30s' }).shutdownTimers(callCeilingMs).forceExitMs, callCeilingMs + 40_000);
 });
 
 function fullEnv() {

@@ -21,7 +21,7 @@ pm2 save && pm2 startup        # survive reboots
 pm2 reload notify              # restart after a deploy: waits for the app's ready signal
 ```
 
-`kill_timeout` is 80 s so in-flight deliveries finish before PM2 escalates to SIGKILL. Keep `instances: 1`: the delivery worker runs in-process and one SQLite file expects one writer.
+`kill_timeout` is 80 s so in-flight deliveries and the audit drain finish before PM2 escalates to SIGKILL (the derivation is in the ecosystem file and in `docs/READINESS.md`). Keep `instances: 1`: the delivery worker runs in-process and one SQLite file expects one writer.
 
 Production with Docker:
 
@@ -67,6 +67,7 @@ Required: `NOTIFY_API_KEYS`, `SMTP_URL`, `SMTP_FROM`.
 - `NOTIFY_API_KEYS` is `id:secret[:role],…`. Each secret must be at least 32 characters. The id scopes messages: a caller only sees messages it created, except an `admin` key, which sees every key's. Roles (the platform scheme): `readwrite` (default), `read` (cannot send or retry), `write` (sends and retries, cannot list or fetch), `admin`. A key without the role gets `403 FORBIDDEN` before the body is validated. See [examples/keys-and-roles.md](examples/keys-and-roles.md).
 - `SMTP_URL` is a nodemailer connection URL such as `smtps://user:pass@host:465`. `json:` logs mails instead of sending (development).
 - `TLS_CERT_PATH` / `TLS_KEY_PATH` enable native HTTPS; both or neither.
+- `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is the shutdown budget for delivering the audit backlog. The force-exit budget is the SMTP worst case (50 000) + `AUDIT_DRAIN_MS` + 10 000 = 65 000 ms by default; PM2's `kill_timeout` (80 000) must stay above it, see [docs/READINESS.md](docs/READINESS.md).
 
 ## API
 

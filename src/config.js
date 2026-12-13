@@ -29,6 +29,7 @@ export class Config {
     this.trustProxy = values.trustProxy;
     this.tls = values.tls;
     this.audit = values.audit;
+    this.auditDrainMs = values.auditDrainMs;
     this.bodyLimit = values.bodyLimit;
     this.dbPath = values.dbPath;
     this.dbBackupDir = values.dbBackupDir;
@@ -58,11 +59,13 @@ export class Config {
    * the Stage 6.1 fix in `application.js` for why the lease TTL is the wrong basis once a heartbeat
    * decouples call duration from lease renewal). Callers pass the same `callCeilingMs`
    * (`EmailChannel.SMTP_WORST_CASE_MS`) they use to size the
-   * worker's own drain wait.
+   * worker's own drain wait. The worker drain stops waiting at `drainMs`; the audit backlog may then
+   * keep being delivered for `auditDrainMs`; the process force-exits at `forceExitMs` = call ceiling +
+   * audit drain + margin. PM2's `kill_timeout` must exceed `forceExitMs`.
    * @param {number} callCeilingMs
    */
   shutdownTimers(callCeilingMs) {
-    return { drainMs: callCeilingMs + Config.DRAIN_MARGIN_MS, forceExitMs: callCeilingMs + Config.FORCE_EXIT_MARGIN_MS };
+    return { drainMs: callCeilingMs + Config.DRAIN_MARGIN_MS, forceExitMs: callCeilingMs + this.auditDrainMs + Config.FORCE_EXIT_MARGIN_MS };
   }
 
   /**
@@ -121,6 +124,7 @@ export class Config {
       trustProxy: r.boolean('TRUST_PROXY', false),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
+      auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
       bodyLimit: r.integer('BODY_LIMIT', 65_536, { min: 1_024 }),
       dbPath: r.optional('DB_PATH') || './data/notify.db',
       dbBackupDir: r.optional('DB_BACKUP_DIR') || undefined,

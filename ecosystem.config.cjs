@@ -5,12 +5,13 @@
 const path = require('node:path');
 
 // kill_timeout must safely exceed the internal force-exit timer, which (Stage 6.1 fix) is
-// `SMTP_WORST_CASE_MS + 10_000` = 50_000 + 10_000 = 60_000 — the worst-case CALL duration, not
+// `SMTP_WORST_CASE_MS + AUDIT_DRAIN_MS + 10_000` = 50_000 + 5_000 + 10_000 = 65_000 with the default
+// AUDIT_DRAIN_MS (raise kill_timeout when you raise it) — the worst-case CALL duration, not
 // LOCK_TTL_MS (the lease TTL; the heartbeat decouples how long a call may run from how long its
 // lease lasts without one, so sizing shutdown timers off the lease TTL was itself a bug fixed in
 // Stage 6.1 — see application.js). The SMTP timeouts are hardcoded in EmailChannel, so no .env
 // value can raise this ceiling.
-// 80_000 = 60_000 + 20_000 (drain/flush/close headroom on top of the force-exit timer itself).
+// 80_000 = 65_000 + 15_000 (close headroom on top of the force-exit timer itself).
 const KILL_TIMEOUT_MS = 80_000;
 
 module.exports = {
