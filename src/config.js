@@ -1,3 +1,4 @@
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit } from '@atc-web/atc-service-core/config';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
@@ -106,14 +107,15 @@ export class Config {
       if (!apiKeys.some((k) => k.id === m[1])) throw new ConfigError(`KEY_DAILY_LIMIT names "${m[1]}", which is not a key in NOTIFY_API_KEYS`);
       keyDailyLimits[m[1]] = Number(m[2]);
     }
-    const publicBaseUrl = (r.optional('PUBLIC_BASE_URL') || '').replace(/\/+$/, '');
+    // https only; http needs ALLOW_INSECURE_URLS=true (a local install), see EnvReader#url.
+    const publicBaseUrl = r.url('PUBLIC_BASE_URL');
     const unsubscribeSecret = r.optional('UNSUBSCRIBE_SECRET');
     if (Boolean(publicBaseUrl) !== Boolean(unsubscribeSecret)) throw new ConfigError('PUBLIC_BASE_URL and UNSUBSCRIBE_SECRET must be set together');
     if (publicBaseUrl && !/^https?:\/\/[^\s/]+(\/[^\s]*)?$/.test(publicBaseUrl)) throw new ConfigError('PUBLIC_BASE_URL must be an absolute http(s) URL');
     if (unsubscribeSecret && unsubscribeSecret.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`UNSUBSCRIBE_SECRET must be at least ${Config.MIN_SECRET_LENGTH} characters`);
 
     return new Config({
-      port: r.integer('PORT', 3001, { min: 1, max: 65535 }),
+      port: r.port('PORT', 3001),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
       trustProxy: r.boolean('TRUST_PROXY', false),
@@ -149,6 +151,6 @@ export class Config {
    * @returns {ApiKey[]}
    */
   static #parseApiKeys(raw) {
-    return /** @type {import('./types.js').ApiKey[]} */ (parseApiKeys(raw, 'NOTIFY_API_KEYS', { roles: ['read', 'readwrite', 'admin'], minSecretLength: Config.MIN_SECRET_LENGTH, roleErrorMessage: () => 'must be read, readwrite or admin' }));
+    return /** @type {import('./types.js').ApiKey[]} */ (parseApiKeys(raw, 'NOTIFY_API_KEYS', { roles: [...CoreApiKeyAuth.ROLES], minSecretLength: Config.MIN_SECRET_LENGTH }));
   }
 }

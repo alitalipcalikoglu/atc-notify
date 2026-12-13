@@ -5,6 +5,7 @@ import { AuditClient } from '@atc-web/atc-service-core/audit';
 import { registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
 import { Ids } from '@atc-web/atc-service-core/ids';
+import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ApiKeyAuth } from './auth.js';
 import { IdempotencyConflictError, InvalidCursorError } from './queue.js';
 import { AuditMetrics } from './audit-metrics.js';
@@ -249,22 +250,23 @@ export class NotifyApi {
     api.addHook('onReady', async () => this.#compileDataValidators(api));
 
     // POST /v1/messages keeps its own, permanent Idempotency-Key dedupe (the key is stored on the message).
-    api.post('/messages', { preHandler: this.#needWrite, config: { audit: AuditClient.route('atc-notify.message.create', (_r, b) => ({ type: 'message', id: b.id }), (_r, b) => ({ channel: b?.channel, status: b?.status })) },
+    api.post('/messages', { preValidation: this.#needWrite, config: { audit: AuditClient.route('atc-notify.message.create', (_r, b) => ({ type: 'message', id: b.id }), (_r, b) => ({ channel: b?.channel, status: b?.status })) },
       schema: {
         body: Schemas.emailBody(this.templates.names()),
         response: { 200: Schemas.message, 202: Schemas.message, 400: Schemas.error },
       },
     }, this.#createMessage);
 
-    api.get('/messages', { schema: { querystring: Schemas.listQuery } }, this.#listMessages);
-    api.get('/messages/:id', { schema: { params: Schemas.idParams, response: { 200: Schemas.message, 404: Schemas.error } } }, this.#getMessage);
-    api.post('/messages/:id/retry', { preHandler: this.#needWrite, config: { idempotent: true, audit: AuditClient.route('atc-notify.message.retry', (r) => ({ type: 'message', id: /** @type {any} */ (r.params).id })) },
+    api.get('/messages', { preValidation: this.#needRead, schema: { querystring: Schemas.listQuery } }, this.#listMessages);
+    api.get('/messages/:id', { preValidation: this.#needRead, schema: { params: Schemas.idParams, response: { 200: Schemas.message, 404: Schemas.error } } }, this.#getMessage);
+    api.post('/messages/:id/retry', { preValidation: this.#needWrite, config: { idempotent: true, audit: AuditClient.route('atc-notify.message.retry', (r) => ({ type: 'message', id: /** @type {any} */ (r.params).id })) },
       schema: { params: Schemas.idParams, response: { 200: Schemas.message, 404: Schemas.error, 409: Schemas.error } },
     }, this.#retryMessage);
     api.get('/templates', async () => ({ items: this.templates.describe(), nextCursor: null }));
 
     // ---- suppressions (admin keys)
-    const admin = { preHandler: this.#needAdmin };
+    // preValidation everywhere: a key without the role gets 403 before the body is validated.
+    const admin = { preValidation: this.#needAdmin };
     const target = (/** @type {any} */ r, /** @type {any} */ b) => ({ type: 'suppression', id: b?.suppression?.email ?? r.params?.email ?? r.body?.email ?? '' });
     api.get('/suppressions', { ...admin, schema: { querystring: Schemas.suppressionList } }, async (request) => {
       const q = /** @type {{ limit?: string, cursor?: string, q?: string }} */ (request.query);
@@ -375,9 +377,14 @@ export class NotifyApi {
     }
   }
 
-  /** Sending and retrying need `readwrite` or `admin`; a `read` key only looks. */
+  /** Sending and retrying need `write`, `readwrite` or `admin` (core `ApiKeyAuth.GRANTS.write`); a `read` key only looks. */
   #needWrite = async (/** @type {import('fastify').FastifyRequest} */ request) => {
-    if (request.apiKeyRole === 'read') throw Object.assign(new Error('this key is read-only'), { statusCode: 403, code: 'FORBIDDEN' });
+    if (!CoreApiKeyAuth.GRANTS.write.includes(request.apiKeyRole)) throw Object.assign(new Error('this key is read-only'), { statusCode: 403, code: 'FORBIDDEN' });
+  };
+
+  /** Listing and fetching need `read`, `readwrite` or `admin`; a `write` key only sends. */
+  #needRead = async (/** @type {import('fastify').FastifyRequest} */ request) => {
+    if (!CoreApiKeyAuth.GRANTS.read.includes(request.apiKeyRole)) throw Object.assign(new Error('this key is write-only'), { statusCode: 403, code: 'FORBIDDEN' });
   };
 
   /** Which messages the caller may see: its own, or every key's for an admin key. @param {import('fastify').FastifyRequest} request */

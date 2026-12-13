@@ -4,13 +4,13 @@ import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 
 /**
  * Bearer API-key authentication for Fastify. Thin wrapper over service-core's `ApiKeyAuth`: roles
- * `read`, `readwrite` (default) and `admin`; `decorate` attaches `request.apiKeyId` and `request.apiKeyRole`.
+ * `read`, `write`, `readwrite` (default) and `admin` (the platform scheme, core `ApiKeyAuth.ROLES`); `decorate` attaches `request.apiKeyId` and `request.apiKeyRole`.
  */
 export class ApiKeyAuth {
   /** @param {ApiKey[]} apiKeys */
   constructor(apiKeys) {
     this.core = new CoreApiKeyAuth(apiKeys, {
-      decorate: (request, key) => { request.apiKeyId = key.id; request.apiKeyRole = /** @type {'read'|'readwrite'|'admin'} */ (key.role); },
+      decorate: (request, key) => { request.apiKeyId = key.id; request.apiKeyRole = /** @type {'read'|'write'|'readwrite'|'admin'} */ (key.role); },
     });
   }
 

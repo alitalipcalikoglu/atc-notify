@@ -64,13 +64,13 @@ All settings come from environment variables and are validated at startup; the p
 
 Required: `NOTIFY_API_KEYS`, `SMTP_URL`, `SMTP_FROM`.
 
-- `NOTIFY_API_KEYS` is `id:secret[:role],…`. Each secret must be at least 32 characters. The id scopes messages: a caller only sees messages it created, except an `admin` key, which sees every key's. Roles: `readwrite` (default), `read` (cannot send or retry), `admin`. See [examples/keys-and-roles.md](examples/keys-and-roles.md).
+- `NOTIFY_API_KEYS` is `id:secret[:role],…`. Each secret must be at least 32 characters. The id scopes messages: a caller only sees messages it created, except an `admin` key, which sees every key's. Roles (the platform scheme): `readwrite` (default), `read` (cannot send or retry), `write` (sends and retries, cannot list or fetch), `admin`. A key without the role gets `403 FORBIDDEN` before the body is validated. See [examples/keys-and-roles.md](examples/keys-and-roles.md).
 - `SMTP_URL` is a nodemailer connection URL such as `smtps://user:pass@host:465`. `json:` logs mails instead of sending (development).
 - `TLS_CERT_PATH` / `TLS_KEY_PATH` enable native HTTPS; both or neither.
 
 ## API
 
-Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Errors are JSON: `{ "error": { "code", "message", "details?" } }`.
+Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Errors are JSON: `{ "error": { "code", "message", "details?" } }`. Error codes: `VALIDATION_FAILED`, `INVALID_CURSOR`, `RECIPIENTS_SUPPRESSED`, `UNSUBSCRIBE_UNAVAILABLE` (400); `UNAUTHORIZED`, `INVALID_SIGNATURE` (401); `FORBIDDEN` (403); `NOT_FOUND` (404); `NOT_RETRYABLE`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RATE_LIMITED`, `QUOTA_EXCEEDED` (429). Full contract: [openapi.yaml](openapi.yaml).
 
 | Method | Path | Purpose |
 |---|---|---|

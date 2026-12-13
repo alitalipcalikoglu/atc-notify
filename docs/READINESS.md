@@ -54,8 +54,10 @@ have.
 Migration mechanism: `Database.MIGRATIONS` is an ordered, append-only array of SQL strings.
 `PRAGMA user_version` tracks how many have been applied. On every open, `#migrate()` runs each
 not-yet-applied migration inside `BEGIN`/`COMMIT` (with `ROLLBACK` on error) and advances
-`user_version`. There is currently exactly one migration (the initial schema), so there is no
-tested example yet of a schema change against an existing database.
+`user_version`. There are 4 migrations: the initial schema; the Stage 6 lease ownership (`owner_token`) and
+`worker_heartbeat` table; the Stage 6.1 `call_started_at` column; the suppression list, bounce events
+and the request hash for idempotent hooks. Each has been applied against an existing database by the
+test suite.
 
 Fresh install: the DB file doesn't exist, `mkdirSync` creates the parent directory, migration 0
 creates the table and indexes, `user_version` becomes 1. Upgrade: the existing file opens with
@@ -76,7 +78,7 @@ no-op against the `json:` dev transport). The result is cached in
 `this.readyCache` for `NotifyApi.READY_CACHE_MS` = `30_000` ms — a hardcoded constant, not
 environment-configurable. A request inside that 30 s window reuses the cached outcome rather than
 re-probing. Returns `200 {status:'ok', worker:'running'|'stopped'}` when the cached check passed,
-`503 {status:'unavailable', error}` when it last failed. Safe to poll: no state mutation, nothing
+`503 {status:'unavailable', error:'a dependency is not ready'}` when it last failed (the cause is logged, never returned: the route needs no credentials). Safe to poll: no state mutation, nothing
 discarded — the only side effect is, at most once per 30 s, a DB read and an SMTP handshake
 attempt, neither of which writes to the `messages` table or touches queued work.
 
