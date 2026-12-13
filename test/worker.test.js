@@ -103,3 +103,25 @@ test('Worker: a rolling pool refills a freed slot instead of waiting for the who
   await worker.stop();
   assert.equal(queue.get(slow.id, 'a')?.status, 'sent');
 });
+
+test('a template that does not render fails the message at once instead of burning every attempt; presence is written once per heartbeat, not per poll', async () => {
+  const { queue, worker } = setup({ MAX_ATTEMPTS: '5' });
+  const { row } = queue.enqueue({ apiKeyId: 'a', channel: 'email', payload: { ...emailBody, template: 'does-not-exist' } });
+  await worker.tick();
+  const done = queue.get(row.id, 'a');
+  assert.deepEqual([done?.status, done?.attempts], ['failed', 1]);
+  assert.match(done?.last_error ?? '', /unknown template/);
+
+  let t = 1_000_000;
+  const config = testConfig({ LOCK_TTL_MS: '5000', HEARTBEAT_MS: '1000' });
+  const presence = testPresence();
+  const w = new Worker({ queue: testQueue(config), presence, channels: [/** @type {any} */ (testEmailChannel(config, {}).channel)], log: silentLog, now: () => t, options: { concurrency: 1, pollMs: 50, retentionDays: 30, heartbeatMs: 1000, drainMs: 5_000 } });
+  await w.tick();
+  assert.equal(presence.latest(), 1_000_000);
+  t += 500;
+  await w.tick();
+  assert.equal(presence.latest(), 1_000_000, 'half a heartbeat later: no write');
+  t += 500;
+  await w.tick();
+  assert.equal(presence.latest(), 1_001_000, 'a full heartbeat later: written');
+});

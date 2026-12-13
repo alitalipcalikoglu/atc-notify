@@ -63,7 +63,14 @@ export class EmailChannel extends Channel {
    * @param {EmailPayload} payload
    */
   async deliver(messageId, payload) {
-    const rendered = this.templates.render(payload.template, payload.data);
+    /** @type {ReturnType<typeof this.templates.render>} */
+    let rendered;
+    try {
+      rendered = this.templates.render(payload.template, payload.data);
+    } catch (err) {
+      // A template that does not render will not render on the next attempt either.
+      throw Object.assign(err instanceof Error ? err : new Error(String(err)), { retryable: false });
+    }
     const info = await this.transport.sendMail({
       from: this.from,
       to: payload.to,
@@ -79,11 +86,12 @@ export class EmailChannel extends Channel {
   }
 
   /**
-   * Permanent SMTP replies (5xx: bad mailbox, policy rejection) fail immediately;
-   * 4xx and network errors retry. 552 "exceeded storage" often clears, so it retries too.
+   * Permanent SMTP replies (5xx: bad mailbox, policy rejection) and errors marked `retryable: false`
+   * (a template that does not render) fail immediately; 4xx and network errors retry. 552 "exceeded storage" often clears, so it retries too.
    * @param {unknown} err
    */
   isRetryable(err) {
+    if (/** @type {{ retryable?: boolean }} */ (err)?.retryable === false) return false;
     const code = /** @type {{ responseCode?: number }} */ (err)?.responseCode;
     if (typeof code !== 'number') return true;
     return code < 500 || code === 552;

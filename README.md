@@ -85,7 +85,7 @@ Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Error
 | GET / POST | `/v1/suppressions` | Admin key. List (`q`, `limit`, `cursor`, totals per reason) or add `{ email, reason?, note? }`. |
 | GET / DELETE | `/v1/suppressions/:email` | Admin key. Look up; allow mail again. |
 | POST | `/v1/suppressions/events` | Admin key. Bounce and complaint reports `{ events: [{ type, email, permanent?, detail? }] }`. |
-| POST | `/v1/hooks/bounces` | Same reports from a provider or relay, signed with `BOUNCE_WEBHOOK_SECRET` (`X-Notify-Signature`). No API key. |
+| POST | `/v1/hooks/bounces` | Same reports from a provider or relay, signed with `BOUNCE_WEBHOOK_SECRET` (`X-Notify-Signature`). No API key. Give each event the provider's `id`: a repeated id is ignored, so provider retries do not count twice. |
 | GET / POST | `/v1/unsubscribe/:token` | One-click unsubscribe link (RFC 8058). GET shows a form, POST suppresses. No API key. |
 | GET | `/metrics` | Prometheus text: messages by status, oldest queued age, suppressions by reason, uptime. |
 

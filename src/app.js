@@ -8,7 +8,7 @@ import { Ids } from '@atc-web/atc-service-core/ids';
 import { ApiKeyAuth } from './auth.js';
 import { IdempotencyConflictError, InvalidCursorError } from './queue.js';
 import { AuditMetrics } from './audit-metrics.js';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 /** @typedef {import('./config.js').Config} Config */
 /** @typedef {import('./types.js').MessageRow} MessageRow */
@@ -108,7 +108,7 @@ class Schemas {
 
   static suppressionReason = { type: 'string', enum: ['hard_bounce', 'complaint', 'soft_bounce', 'unsubscribe', 'manual'] };
   static addSuppression = { type: 'object', additionalProperties: false, required: ['email'], properties: { email: Schemas.email, reason: Schemas.suppressionReason, note: { type: 'string', maxLength: 500 } } };
-  static bounceEvents = { type: 'object', additionalProperties: false, required: ['events'], properties: { events: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'object', additionalProperties: false, required: ['type', 'email'], properties: { type: { type: 'string', enum: ['bounce', 'complaint'] }, email: Schemas.email, permanent: { type: 'boolean' }, detail: { type: 'string', maxLength: 1000 } } } } } };
+  static bounceEvents = { type: 'object', additionalProperties: false, required: ['events'], properties: { events: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'object', additionalProperties: false, required: ['type', 'email'], properties: { type: { type: 'string', enum: ['bounce', 'complaint'] }, email: Schemas.email, permanent: { type: 'boolean' }, detail: { type: 'string', maxLength: 1000 }, id: { type: 'string', minLength: 1, maxLength: 128 } } } } } };
   static suppressionList = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', maxLength: 512 }, q: { type: 'string', maxLength: 254 } } };
   static emailParams = { type: 'object', properties: { email: Schemas.email }, required: ['email'] };
 
@@ -293,11 +293,17 @@ export class NotifyApi {
     return { email: r.email, reason: r.reason, source: r.source, note: r.note, createdAt: new Date(r.created_at).toISOString() };
   }
 
-  /** @param {{ type: 'bounce'|'complaint', email: string, permanent?: boolean, detail?: string }[]} events @param {string} source */
+  /** @param {{ type: 'bounce'|'complaint', email: string, permanent?: boolean, detail?: string, id?: string }[]} events @param {string} source */
   #report(events, source) {
+    const now = Date.now();
     let suppressed = 0;
-    for (const e of events) if (this.suppressions.report(e, source)) suppressed++;
-    return { received: events.length, suppressed };
+    let duplicates = 0;
+    for (const e of events) {
+      // A provider retries its notifications: the same event id from the same source counts once, so one soft bounce cannot reach SOFT_BOUNCE_LIMIT by itself.
+      if (e.id !== undefined && !this.suppressions.seen(`${source}:${e.id}`, now)) { duplicates++; continue; }
+      if (this.suppressions.report(e, source, now)) suppressed++;
+    }
+    return { received: events.length, suppressed, duplicates };
   }
 
   /**
@@ -318,9 +324,9 @@ export class NotifyApi {
       }
       /** @type {any} */ let body;
       try { body = JSON.parse(raw); } catch { return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'body is not JSON' } }); }
-      const ok = Array.isArray(body?.events) && body.events.length <= 500 && body.events.every((/** @type {any} */ e) => (e?.type === 'bounce' || e?.type === 'complaint') && typeof e.email === 'string' && /^[^\s@]+@[^\s@]+$/.test(e.email) && e.email.length <= 254);
-      if (!ok) return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'expected { events: [{ type: "bounce"|"complaint", email, permanent?, detail? }] }' } });
-      return this.#report(body.events.map((/** @type {any} */ e) => ({ type: e.type, email: e.email, permanent: e.permanent !== false, detail: typeof e.detail === 'string' ? e.detail : undefined })), 'hook');
+      const ok = Array.isArray(body?.events) && body.events.length <= 500 && body.events.every((/** @type {any} */ e) => (e?.type === 'bounce' || e?.type === 'complaint') && typeof e.email === 'string' && /^[^\s@]+@[^\s@]+$/.test(e.email) && e.email.length <= 254 && (e.id === undefined || (typeof e.id === 'string' && e.id.length > 0 && e.id.length <= 128)));
+      if (!ok) return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'expected { events: [{ type: "bounce"|"complaint", email, permanent?, detail?, id? }] }' } });
+      return this.#report(body.events.map((/** @type {any} */ e) => ({ type: e.type, email: e.email, permanent: e.permanent !== false, detail: typeof e.detail === 'string' ? e.detail : undefined, id: typeof e.id === 'string' ? e.id : undefined })), 'hook');
     });
     const unsubscribePage = (/** @type {string} */ title, /** @type {string} */ text, /** @type {string} */ form = '') => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title><style>body{font:16px system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem;color:#111}button{font:inherit;padding:.6rem 1.2rem}</style></head><body><h1>${title}</h1><p>${text}</p>${form}</body></html>`;
     pub.get('/v1/unsubscribe/:token', async (request, reply) => {
@@ -387,8 +393,8 @@ export class NotifyApi {
       return reply.code(400).send({ error: { code: 'INVALID_IDEMPOTENCY_KEY', message: 'Idempotency-Key must be 8-255 characters of A-Z a-z 0-9 . _ : -' } });
     }
     const idempotencyKey = header ?? null;
-    const validate = this.dataValidators.get(payload.template);
-    if (!validate) throw Object.assign(new Error(`unknown template "${payload.template}"`), { statusCode: 400, code: 'UNKNOWN_TEMPLATE' });
+    // The body schema restricts `template` to the registered names, so a validator always exists.
+    const validate = /** @type {NonNullable<ReturnType<typeof this.dataValidators.get>>} */ (this.dataValidators.get(payload.template));
     if (!validate(payload.data)) {
       return reply.code(400).send({
         error: {
@@ -408,6 +414,8 @@ export class NotifyApi {
       if (request.apiKeyRole !== 'readwrite' && request.apiKeyRole !== 'admin') return reply.code(403).send({ error: { code: 'FORBIDDEN', message: 'transactional mail needs a readwrite or admin key' } });
       if (payload.unsubscribe) return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'a transactional message cannot carry an unsubscribe link' } });
     }
+    // Hashed before the suppression filter below changes the payload: a replay must match what the caller sent, not what was deliverable at the time.
+    const requestHash = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
     /** @type {string[]} */
     const suppressed = [];
     for (const field of /** @type {const} */ (['to', 'cc', 'bcc'])) {
@@ -420,21 +428,25 @@ export class NotifyApi {
     if (!payload.to.length) return reply.code(422).send({ error: { code: 'RECIPIENTS_SUPPRESSED', message: 'every "to" address is suppressed', details: suppressed.map((email) => ({ email })) } });
     // A replay (same key, same payload after the same suppression filter) is answered before the quota is looked at.
     if (idempotencyKey && this.queue.findIdempotent(request.apiKeyId, idempotencyKey)) {
-      const { row } = this.queue.enqueue({ apiKeyId: request.apiKeyId, idempotencyKey, channel: payload.channel, payload });
+      const { row } = this.queue.enqueue({ apiKeyId: request.apiKeyId, idempotencyKey, channel: payload.channel, payload, requestHash });
       return reply.header('location', `/v1/messages/${row.id}`).header(Idempotency.REPLAYED, 'true').code(200).send(MessageView.from(row));
     }
     const recipients = [...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])];
     const now = Date.now();
-    const over = this.quota.check(request.apiKeyId, recipients, now);
-    if (over) {
+    // Quota check and enqueue in one transaction, so several API processes cannot each admit the last slot.
+    const outcome = this.queue.db.transaction(() => {
+      const over = this.quota.check(request.apiKeyId, recipients, now);
+      if (over) return { over };
+      const r = this.queue.enqueue({ apiKeyId: request.apiKeyId, idempotencyKey, channel: payload.channel, payload, requestHash }, now);
+      if (r.created) this.quota.record(request.apiKeyId, recipients, now);
+      return { ...r, over: null };
+    });
+    if (outcome.over) {
+      const over = outcome.over;
       reply.header('retry-after', String(over.retryAfterSec));
       return reply.code(429).send({ error: { code: 'QUOTA_EXCEEDED', message: over.scope === 'key' ? `this key may send to ${over.limit} recipients per day` : `${over.recipient} may get ${over.limit} mails per hour`, details: [{ scope: over.scope, limit: over.limit, retryAfterSec: over.retryAfterSec }] } });
     }
-    const { row, created } = this.queue.db.transaction(() => {
-      const r = this.queue.enqueue({ apiKeyId: request.apiKeyId, idempotencyKey, channel: payload.channel, payload }, now);
-      if (r.created) this.quota.record(request.apiKeyId, recipients, now);
-      return r;
-    });
+    const { row, created } = /** @type {{ row: import('./types.js').MessageRow, created: boolean }} */ (outcome);
     request.log.info({ messageId: row.id, channel: row.channel, created, suppressed: suppressed.length }, created ? 'message queued' : 'idempotent replay');
     reply.header('location', `/v1/messages/${row.id}`);
     if (!created) reply.header(Idempotency.REPLAYED, 'true');

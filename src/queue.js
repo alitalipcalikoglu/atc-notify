@@ -82,7 +82,7 @@ class Cursor {
 export class Queue {
   static COLUMNS = `id, api_key_id, idempotency_key, channel, payload, status, attempts, max_attempts,
     next_attempt_at, locked_until, last_error, provider_id, created_at, updated_at, sent_at, owner_token,
-    call_started_at`;
+    call_started_at, request_hash`;
 
   /**
    * @param {Database} db
@@ -97,8 +97,8 @@ export class Queue {
     this.stmt = {
       insert: db.prepare(`
         INSERT INTO messages (id, api_key_id, idempotency_key, channel, payload, status, attempts,
-          max_attempts, next_attempt_at, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?)
+          max_attempts, next_attempt_at, created_at, updated_at, request_hash)
+        VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)
         ON CONFLICT (api_key_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`),
       byIdempotency: db.prepare(`SELECT ${C} FROM messages WHERE api_key_id = ? AND idempotency_key = ?`),
       byId: db.prepare(`SELECT ${C} FROM messages WHERE id = ? AND (? IS NULL OR api_key_id = ?)`),
@@ -143,7 +143,7 @@ export class Queue {
    * DIFFERENT channel or payload, it's a conflict — the key identifies one logical send, not a
    * slot to overwrite — and throws {@link IdempotencyConflictError} rather than silently
    * succeeding with the original (stale) content.
-   * @param {{ apiKeyId: string, idempotencyKey?: string|null, channel: 'email', payload: object }} input
+   * @param {{ apiKeyId: string, idempotencyKey?: string|null, channel: 'email', payload: object, requestHash?: string|null }} input  `requestHash`: hash of the caller's body as sent, compared on a replay instead of the stored payload (which the suppression list may have changed since).
    * @param {number} [now]
    * @returns {{ row: MessageRow, created: boolean }}
    */
@@ -152,14 +152,15 @@ export class Queue {
     const key = input.idempotencyKey ?? null;
     const payloadJson = JSON.stringify(input.payload);
     const result = this.stmt.insert.run(
-      id, input.apiKeyId, key, input.channel, payloadJson, this.maxAttempts, now, now, now,
+      id, input.apiKeyId, key, input.channel, payloadJson, this.maxAttempts, now, now, now, input.requestHash ?? null,
     );
     if (result.changes === 1) {
       return { row: /** @type {MessageRow} */ (this.stmt.byId.get(id, input.apiKeyId, input.apiKeyId)), created: true };
     }
     const existing = /** @type {MessageRow|undefined} */ (this.stmt.byIdempotency.get(input.apiKeyId, key));
     if (!existing) throw new Error('enqueue: insert ignored but no existing row found');
-    if (existing.channel !== input.channel || existing.payload !== payloadJson) throw new IdempotencyConflictError(/** @type {string} */ (key));
+    const sameRequest = existing.request_hash && input.requestHash ? existing.request_hash === input.requestHash : existing.payload === payloadJson;
+    if (existing.channel !== input.channel || !sameRequest) throw new IdempotencyConflictError(/** @type {string} */ (key));
     return { row: existing, created: false };
   }
 

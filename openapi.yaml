@@ -799,13 +799,15 @@ components:
               email: { type: string, format: email }
               permanent: { type: boolean, description: 'Hard bounce (default true). A soft bounce suppresses after `SOFT_BOUNCE_LIMIT`.' }
               detail: { type: string, maxLength: 1000 }
+              id: { type: string, minLength: 1, maxLength: 128, description: "The provider's event id. A repeated id from the same source is ignored (counted in `duplicates`), so a provider's retries of one soft bounce count once." }
 
     BounceResult:
       type: object
-      required: [received, suppressed]
+      required: [received, suppressed, duplicates]
       properties:
         received: { type: integer }
         suppressed: { type: integer }
+        duplicates: { type: integer, description: Events whose `id` was handled before (provider retries). }
 
     MessageList:
       type: object

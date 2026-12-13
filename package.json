@@ -2,7 +2,7 @@
   "name": "@atc-web/atc-notify",
   "version": "1.32.0",
   "private": true,
-  "description": "Notification service: queued email and signed webhook delivery over HTTP",
+  "description": "Notification service: queued e-mail delivery with templates, suppression lists and send quotas over HTTP",
   "license": "MIT",
   "repository": {
     "type": "git",

@@ -57,3 +57,5 @@ watch -n1 'curl -s $NOTIFY/metrics -H "Authorization: Bearer $KEY" | grep -E "no
 ```
 
 `notify_oldest_queued_age_seconds` growing means deliveries are stuck; check `lastError` on the oldest queued items.
+
+A manual retry starts the attempt counter over and is not counted against the send quotas again: the message was admitted when it was accepted, and its recipients were counted then.

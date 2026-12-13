@@ -79,5 +79,16 @@ export class Database extends CoreDatabase {
       PRIMARY KEY (scope, bucket)
     );
     `,
+    `
+    -- Provider event ids already handled by the bounce hook, so a provider's retries of one
+    -- notification count once; and the hash of the caller's original request body, so an
+    -- idempotent replay still matches after the suppression list changed between the two calls.
+    CREATE TABLE bounce_events (
+      id  TEXT PRIMARY KEY,
+      at  INTEGER NOT NULL
+    );
+    CREATE INDEX bounce_events_at ON bounce_events (at);
+    ALTER TABLE messages ADD COLUMN request_hash TEXT;
+    `,
   ];
 }

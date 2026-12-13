@@ -53,7 +53,7 @@ curl -s -X POST $NOTIFY/v1/suppressions/events -H "Authorization: Bearer $ADMIN"
 ```
 
 ```json
-{ "received": 3, "suppressed": 2 }
+{ "received": 3, "suppressed": 2, "duplicates": 0 }
 ```
 
 Or straight from the provider (or a relay without a key) through the signed hook. Set `BOUNCE_WEBHOOK_SECRET` (32+ characters) and sign `<unix seconds>.<raw body>`:
@@ -82,3 +82,4 @@ The mail carries `List-Unsubscribe: <https://notify.example.com/v1/unsubscribe/â
 - Removing an address from the list does not reset the provider's own suppression list; check both.
 - The hook takes one neutral format. SES, SendGrid or Postmark events need a few lines of translation in a relay.
 - `unsubscribe: true` needs one recipient: one header cannot unsubscribe several people.
+- Providers retry their notifications. Send each event with the provider's `id`; a repeated `id` from the same source is ignored (`duplicates` in the response), so one soft bounce delivered three times does not reach `SOFT_BOUNCE_LIMIT`.

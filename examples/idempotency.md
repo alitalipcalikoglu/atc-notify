@@ -31,3 +31,5 @@ Second call with the same `Idempotency-Key`: `200 OK`, `Idempotent-Replayed: tru
 |---|---|
 | `202 Accepted` | New message queued |
 | `200 OK` | Replay; body is the existing message |
+
+The replay check compares the body as you sent it, not the recipients that were deliverable at the time: an address suppressed between the first call and the retry (a bounce meanwhile) still gives `200` with `Idempotent-Replayed: true`, never `409`.

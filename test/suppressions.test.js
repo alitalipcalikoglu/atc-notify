@@ -61,7 +61,7 @@ test('bounce reports: hard bounces and complaints suppress at once, soft ones af
   t.after(() => s.app.close());
   const events = [{ type: 'bounce', email: 'hard@example.com' }, { type: 'complaint', email: 'spam@example.com' }, { type: 'bounce', email: 'soft@example.com', permanent: false }];
   let res = await s.call('POST', '/v1/suppressions/events', { events }, ADMIN_KEY);
-  assert.deepEqual(res.json(), { received: 3, suppressed: 2 });
+  assert.deepEqual(res.json(), { received: 3, suppressed: 2, duplicates: 0 });
   assert.equal(s.policy.suppressions.get('soft@example.com'), undefined, 'one soft bounce is not enough');
   const body = JSON.stringify({ events: [{ type: 'bounce', email: 'soft@example.com', permanent: false, detail: 'mailbox full' }] });
   res = await s.app.inject({ method: 'POST', url: '/v1/hooks/bounces', payload: body, headers: { 'content-type': 'application/json', 'x-notify-signature': sign(body) } });
@@ -116,4 +116,29 @@ test('one-click unsubscribe: header on the mail, GET shows a page, POST suppress
   await s.worker.tick();
   const after = s.queue.get(row.id, null);
   assert.deepEqual([after?.status, after?.last_error], ['failed', 'every recipient is suppressed']);
+});
+
+test('bounce hook: a provider retrying one event (same id) counts once; an idempotent replay survives a suppression in between', async (t) => {
+  const s = await setup();
+  t.after(() => s.app.close());
+  const post = (/** @type {object} */ body) => { const raw = JSON.stringify(body); return s.app.inject({ method: 'POST', url: '/v1/hooks/bounces', payload: raw, headers: { 'content-type': 'application/json', 'x-notify-signature': sign(raw) } }); };
+  const soft = { type: 'bounce', email: 'retry@example.com', permanent: false, id: 'evt-1' };
+  for (let i = 0; i < 3; i++) await post({ events: [soft] });
+  const r = await post({ events: [soft] });
+  assert.deepEqual(r.json(), { received: 1, suppressed: 0, duplicates: 1 });
+  assert.equal(s.policy.suppressions.get('retry@example.com'), undefined, 'four deliveries of one soft bounce are one soft bounce');
+  await post({ events: [{ ...soft, id: 'evt-2' }] });
+  assert.equal(s.policy.suppressions.get('retry@example.com')?.reason, 'soft_bounce', 'a second distinct event reaches the limit of 2');
+  assert.equal((await post({ events: [{ ...soft, id: '' }] })).statusCode, 400, 'an empty id is refused');
+  assert.equal((await post({ events: [{ type: 'bounce', email: 'noid@example.com', permanent: false }] })).json().duplicates, 0, 'without an id every delivery counts, as before');
+
+  const headers = { authorization: `Bearer ${API_KEY}`, 'idempotency-key': 'order-77', 'content-type': 'application/json' };
+  const payload = { ...emailBody, to: ['keep@example.com', 'gone@example.com'] };
+  const first = await s.app.inject({ method: 'POST', url: '/v1/messages', headers, payload });
+  assert.equal(first.statusCode, 202);
+  await s.call('POST', '/v1/suppressions/events', { events: [{ type: 'bounce', email: 'gone@example.com' }] }, ADMIN_KEY);
+  const replay = await s.app.inject({ method: 'POST', url: '/v1/messages', headers, payload });
+  assert.deepEqual([replay.statusCode, replay.headers['idempotent-replayed'], replay.json().id], [200, 'true', first.json().id], 'the same body replays although one recipient is now suppressed');
+  const changed = await s.app.inject({ method: 'POST', url: '/v1/messages', headers, payload: { ...payload, to: ['keep@example.com'] } });
+  assert.equal(changed.json().error.code, 'IDEMPOTENCY_MISMATCH', 'a different body is still a conflict');
 });

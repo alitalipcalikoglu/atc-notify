@@ -66,3 +66,5 @@ Stop-free backup of the queue database:
 ```bash
 sqlite3 data/notify.db ".backup 'notify-$(date +%F).db'"
 ```
+
+`/ready` stays `200` with `"worker": "stopped"` when no worker heartbeat has been seen for `4 x HEARTBEAT_MS`: an API-only process is not pulled from rotation while the worker restarts. Alert on `notify_worker_up == 0` instead; mail queues up meanwhile and goes out when a worker is back.

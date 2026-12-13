@@ -40,6 +40,8 @@ export class Worker {
     this.quota = quota ?? null;
     this.queue = queue;
     this.presence = presence;
+    /** When the presence row was last written; it is renewed every `heartbeatMs`, not every poll. */
+    this.lastBeat = -Infinity;
     this.channels = new Map(channels.map((c) => [c.name, c]));
     this.log = log;
     this.options = options;
@@ -121,7 +123,7 @@ export class Worker {
 
   /** @param {number} now */
   #pass(now) {
-    this.presence.beat(now);
+    if (now - this.lastBeat >= this.options.heartbeatMs) { this.presence.beat(now); this.lastBeat = now; }
     this.#reclaimStale();
     this.#maintenance(now);
     if (!this.claiming) return;

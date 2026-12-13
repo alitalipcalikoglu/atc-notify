@@ -54,6 +54,7 @@
  * @property {string|null} idempotency_key
  * @property {'email'} channel
  * @property {string} payload            JSON-encoded {@link EmailPayload}.
+ * @property {string|null} request_hash  SHA-256 of the caller's body before suppression filtering; null for rows from before it was recorded.
  * @property {MessageStatus} status
  * @property {number} attempts
  * @property {number} max_attempts

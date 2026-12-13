@@ -31,9 +31,24 @@ export class SuppressionStore {
       soft: db.prepare(`INSERT INTO soft_bounces (email, count, last_at) VALUES (?, 1, ?)
         ON CONFLICT (email) DO UPDATE SET count = count + 1, last_at = excluded.last_at RETURNING count`),
       softClear: db.prepare('DELETE FROM soft_bounces WHERE email = ?'),
+      seen: db.prepare('INSERT OR IGNORE INTO bounce_events (id, at) VALUES (?, ?)'),
+      purgeSeen: db.prepare('DELETE FROM bounce_events WHERE at < ?'),
       count: db.prepare('SELECT COUNT(*) AS n FROM suppressions'),
       byReason: db.prepare('SELECT reason, COUNT(*) AS n FROM suppressions GROUP BY reason'),
     };
+  }
+
+  /** How long a handled provider event id is remembered. */
+  static SEEN_TTL_MS = 7 * 86_400_000;
+
+  /**
+   * Records a provider event id; false when it was handled before (a provider retrying its notification).
+   * @param {string} id  Scoped by the caller (`<source>:<provider id>`).
+   * @param {number} [now]
+   */
+  seen(id, now = Date.now()) {
+    this.stmt.purgeSeen.run(now - SuppressionStore.SEEN_TTL_MS);
+    return Number(this.stmt.seen.run(id, now).changes) === 1;
   }
 
   /** @param {string} email */
