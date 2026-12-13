@@ -21,10 +21,19 @@ Fields that change over time:
 
 ## List
 
-Newest first, cursor paging, optional status filter.
+Newest first, cursor paging, filters combine with AND:
+
+| Query | Matches |
+|---|---|
+| `status` | `scheduled`, `queued`, `processing`, `sent`, `failed`, `cancelled` |
+| `template` | Template name |
+| `to` | The first `to` address, case-insensitive (indexed; cc/bcc and further recipients are not matched) |
+| `from`, `to_date` | Created at or after `from`, before `to_date` (ISO 8601) |
 
 ```bash
 curl -s "$NOTIFY/v1/messages?status=failed&limit=50" -H "Authorization: Bearer $KEY"
+curl -s "$NOTIFY/v1/messages?template=password-reset&to=ali@example.com" -H "Authorization: Bearer $KEY"
+curl -s "$NOTIFY/v1/messages?from=2026-12-01T00:00:00Z&to_date=2026-12-02T00:00:00Z" -H "Authorization: Bearer $KEY"
 ```
 
 ```json
@@ -49,6 +58,31 @@ curl -s -X POST $NOTIFY/v1/messages/<id>/retry -H "Authorization: Bearer $KEY"
 ```
 
 `200` with the message back in `queued`, `attempts` reset to 0. Only `failed` messages can be retried: anything else answers `409 NOT_RETRYABLE` with the current status in the message.
+
+## Retry many failed messages at once
+
+After an SMTP outage, re-queue every failure since it began, optionally one template only, at most 500 per call (default 100):
+
+```bash
+curl -s -X POST $NOTIFY/v1/messages/retry -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{ "status": "failed", "since": "2026-12-13T08:00:00Z", "template": "order-shipped", "limit": 200 }'
+```
+
+```json
+{ "retried": 143, "stoppedByQuota": false }
+```
+
+Oldest failure first. Unlike a single retry, each message is counted against the send quotas again, as a fresh send would be: the first message that would break `DAILY_SEND_LIMIT` or `RECIPIENT_HOURLY_LIMIT` stops the run with `stoppedByQuota: true` and the rest stay `failed`; call again when the quota window has moved. `retried: 0` with `stoppedByQuota: false` means nothing matched. An `admin` key retries every key's messages; other keys only their own. Pitfall: a message that failed because of a bad address or a missing attachment fails again on retry; filter with `template` and `since` so a retry round does not re-send known-bad messages.
+
+## Cancel a message
+
+A `scheduled` or `queued` message can be taken out before the worker picks it up:
+
+```bash
+curl -s -X DELETE $NOTIFY/v1/messages/<id> -H "Authorization: Bearer $KEY"
+```
+
+`200` with `status: "cancelled"`. A message that is `processing` is already with the SMTP server and answers `409 NOT_CANCELLABLE`, as do `sent`, `failed` and `cancelled` ones. Cancelled rows are kept for `RETENTION_DAYS` like finished ones and cannot be retried. See [scheduling.md](scheduling.md) for the typical use: a scheduled campaign mail pulled before it goes out.
 
 ## Watching the queue drain
 

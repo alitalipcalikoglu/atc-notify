@@ -158,7 +158,7 @@ test('GET /v1/info reports service identity and real, currently-enabled capabili
   assert.equal(body.service, 'atc-notify');
   assert.equal(body.version, '1.0.0');
   assert.equal(body.apiVersion, 'v1');
-  assert.deepEqual(body.capabilities, ['email', 'templates', 'idempotency', 'suppressions', 'send-quotas'], 'only the channel actually wired into this app instance');
+  assert.deepEqual(body.capabilities, ['email', 'templates', 'idempotency', 'suppressions', 'send-quotas', 'scheduling', 'cancel', 'bulk-retry', 'operator-templates'], 'only the channel actually wired into this app instance; attachments and delivery events need MEDIA_URL / WEBHOOK_OUT_URL');
   assert.equal(typeof body.schemaVersion, 'number');
   assert.equal(typeof body.serviceCore, 'string');
 });

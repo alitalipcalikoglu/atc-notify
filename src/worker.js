@@ -5,6 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 /** @typedef {import('./types.js').MessageRow} MessageRow */
 /** @typedef {import('./types.js').MinimalLogger} MinimalLogger */
 /** @typedef {import('./channels/channel.js').Channel<any>} AnyChannel */
+import { Outbox } from './outbox.js';
 
 /**
  * Background delivery loop. Claims due messages into a rolling pool (up to `concurrency` in
@@ -32,12 +33,14 @@ export class Worker {
    * @param {MinimalLogger} deps.log
    * @param {import('./suppressions.js').SuppressionStore} [deps.suppressions]  Checked again right before sending.
    * @param {import('./send-quota.js').SendQuota} [deps.quota]  Its counters are purged with the history.
+   * @param {Outbox} [deps.outbox]  Receives `message.sent` / `message.failed` in the same transaction as the status change.
    * @param {{ concurrency: number, pollMs: number, retentionDays: number, heartbeatMs: number, drainMs: number }} deps.options
    * @param {() => number} [deps.now]
    */
-  constructor({ queue, presence, channels, log, options, suppressions, quota, now = Date.now }) {
+  constructor({ queue, presence, channels, log, options, suppressions, quota, outbox, now = Date.now }) {
     this.suppressions = suppressions ?? null;
     this.quota = quota ?? null;
+    this.outbox = outbox ?? null;
     this.queue = queue;
     this.presence = presence;
     /** When the presence row was last written; it is renewed every `heartbeatMs`, not every poll. */
@@ -183,13 +186,21 @@ export class Worker {
         if (!payload.to.length) throw Object.assign(new Error('every recipient is suppressed'), { retryable: false });
       }
       const providerId = await channel.deliver(row.id, payload);
-      const ok = this.queue.markSent(row.id, ownerToken, providerId, this.now());
+      const ok = this.queue.db.transaction(() => {
+        const marked = this.queue.markSent(row.id, ownerToken, providerId, this.now());
+        if (marked && this.outbox) this.outbox.add('message.sent', Outbox.messageData(/** @type {MessageRow} */ (this.queue.get(row.id, null))), this.now());
+        return marked;
+      });
       if (!ok) { this.log.warn(meta, 'lock lost before this delivery could be recorded; result discarded, another worker already reclaimed it'); return; }
       this.log.info({ ...meta, providerId, durationMs: this.now() - started }, 'delivered');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const retryable = /** @type {{ retryable?: boolean }} */ (err)?.retryable === false ? false : channel ? channel.isRetryable(err) : false;
-      const updated = this.queue.markFailure(row, ownerToken, message, { final: !retryable, now: this.now() });
+      const updated = this.queue.db.transaction(() => {
+        const u = this.queue.markFailure(row, ownerToken, message, { final: !retryable, now: this.now() });
+        if (u?.status === 'failed' && this.outbox) this.outbox.add('message.failed', Outbox.messageData(u), this.now());
+        return u;
+      });
       if (!updated) { this.log.warn(meta, 'lock lost before this failure could be recorded; result discarded, another worker already reclaimed it'); return; }
       const level = updated.status === 'failed' ? 'error' : 'warn';
       this.log[level]({ ...meta, err, status: updated.status, nextAttemptAt: updated.next_attempt_at }, 'delivery failed');
@@ -211,6 +222,7 @@ export class Worker {
     const purged = this.queue.purge(now - this.options.retentionDays * 86_400_000);
     if (purged) this.log.info({ purged }, 'purged finished messages past retention');
     this.quota?.purge(now);
+    this.outbox?.prune(now - this.options.retentionDays * 86_400_000);
     const staleHeartbeats = this.presence.purgeStale(now, Worker.MAINTENANCE_INTERVAL_MS * 5);
     if (staleHeartbeats) this.log.debug({ staleHeartbeats }, 'purged stale worker_heartbeat rows');
   }

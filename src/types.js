@@ -41,11 +41,16 @@
  * @property {Record<string, number>} keyDailyLimits
  * @property {number} recipientHourlyLimit Mails per recipient per hour (0 = off).
  * @property {{ secret: string, baseUrl: string }|null} unsubscribe  One-click unsubscribe links; null = off.
+ * @property {number} maxScheduleDays       How far ahead `sendAt` may lie (`MAX_SCHEDULE_DAYS`).
+ * @property {{ url: string, apiKey: string, timeoutMs: number }|null} media  atc-media, source of attachments; null = attachments refused.
+ * @property {number} maxAttachmentBytes    Total attachment bytes per message (`MAX_ATTACHMENT_BYTES`).
+ * @property {string[]} attachmentMimeTypes MIME types an attachment may have (`ATTACHMENT_MIME_TYPES`).
+ * @property {{ url: string, apiKey: string, timeoutMs: number }|null} webhookOut  atc-webhook-out, receives delivery status events; null = off.
  */
 
 /** @typedef {import('./config.js').Config} Config */
 
-/** @typedef {'queued'|'processing'|'sent'|'failed'} MessageStatus */
+/** @typedef {'scheduled'|'queued'|'processing'|'sent'|'failed'|'cancelled'} MessageStatus */
 
 /**
  * Row shape of the `messages` table.
@@ -68,6 +73,53 @@
  * @property {number|null} sent_at
  * @property {string|null} owner_token    The fencing token of whoever currently holds the lock; null when not `processing`.
  * @property {number|null} call_started_at  ms since epoch; set right before `channel.deliver()` is invoked, null when that boundary was never reached or the row is not `processing`. NOT proof the external call itself ran — see `Queue#reclaimExpired`.
+ * @property {number|null} send_at       Requested delivery time of a scheduled message (epoch ms); null = send as soon as possible.
+ * @property {string} template           Copy of `payload.template`, for the indexed list filter.
+ * @property {string} recipient          Lower-cased first `to` address, for the indexed list filter.
+ */
+
+/**
+ * @typedef {object} Attachment
+ * @property {string} mediaId   atc-media file id (`fil_…`).
+ * @property {string} [filename]  Name shown to the recipient; defaults to the file's own name.
+ */
+
+/**
+ * Row shape of the `templates` table.
+ * @typedef {object} TemplateRow
+ * @property {string} name
+ * @property {number} version
+ * @property {string} description
+ * @property {string} schema    JSON Schema (JSON text) for `data`.
+ * @property {string} content   JSON text of {@link TemplateContent}.
+ * @property {string} sample    JSON text: example `data` the template must render with.
+ * @property {string} created_by
+ * @property {number} created_at
+ */
+
+/**
+ * Body of an operator template. Every string may carry `{{variable}}` placeholders, replaced by
+ * the value of `data.variable`; the layout escapes everything on output.
+ * @typedef {object} TemplateContent
+ * @property {string} appName
+ * @property {string} subject
+ * @property {string} title
+ * @property {string[]} paragraphs
+ * @property {{ label: string, url: string }} [button]
+ * @property {string} [footnote]
+ */
+
+/**
+ * Row shape of the `outbox` table.
+ * @typedef {object} OutboxRow
+ * @property {number} seq
+ * @property {string} type
+ * @property {string} data
+ * @property {number} created_at
+ * @property {number} next_at
+ * @property {number} attempts
+ * @property {number|null} sent_at
+ * @property {string|null} last_error
  */
 
 /**
@@ -80,6 +132,8 @@
  * @property {string} [replyTo]
  * @property {Record<string, unknown>} data
  * @property {boolean} [unsubscribe]  Add one-click `List-Unsubscribe` headers (single `to`, no cc/bcc).
+ * @property {boolean} [transactional]  Account mail: reaches unsubscribed and complaining addresses.
+ * @property {Attachment[]} [attachments]  Files from atc-media, fetched at send time.
  */
 
 /**

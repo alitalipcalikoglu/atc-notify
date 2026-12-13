@@ -20,6 +20,9 @@ export class Config {
   // combination for config validation to reject here; `test/config.test.js` locks the ordering in.
   static DRAIN_MARGIN_MS = 5_000;
   static FORCE_EXIT_MARGIN_MS = 10_000;
+  /** Attachment types allowed by default; `ATTACHMENT_MIME_TYPES` replaces the list. */
+  static DEFAULT_ATTACHMENT_MIME_TYPES = ['application/pdf', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'text/plain', 'text/csv', 'application/zip',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'];
 
   /** @param {import('./types.js').ConfigValues} values */
   constructor(values) {
@@ -51,6 +54,11 @@ export class Config {
     this.keyDailyLimits = values.keyDailyLimits;
     this.recipientHourlyLimit = values.recipientHourlyLimit;
     this.unsubscribe = values.unsubscribe;
+    this.maxScheduleDays = values.maxScheduleDays;
+    this.media = values.media;
+    this.maxAttachmentBytes = values.maxAttachmentBytes;
+    this.attachmentMimeTypes = values.attachmentMimeTypes;
+    this.webhookOut = values.webhookOut;
     Object.freeze(this);
   }
 
@@ -116,6 +124,8 @@ export class Config {
     if (Boolean(publicBaseUrl) !== Boolean(unsubscribeSecret)) throw new ConfigError('PUBLIC_BASE_URL and UNSUBSCRIBE_SECRET must be set together');
     if (publicBaseUrl && !/^https?:\/\/[^\s/]+(\/[^\s]*)?$/.test(publicBaseUrl)) throw new ConfigError('PUBLIC_BASE_URL must be an absolute http(s) URL');
     if (unsubscribeSecret && unsubscribeSecret.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`UNSUBSCRIBE_SECRET must be at least ${Config.MIN_SECRET_LENGTH} characters`);
+    const attachmentMimeTypes = r.list('ATTACHMENT_MIME_TYPES', Config.DEFAULT_ATTACHMENT_MIME_TYPES.join(','));
+    for (const m of attachmentMimeTypes) if (!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(m)) throw new ConfigError(`ATTACHMENT_MIME_TYPES entry "${m}" is not a MIME type`);
 
     return new Config({
       port: r.port('PORT', 3001),
@@ -146,7 +156,27 @@ export class Config {
       keyDailyLimits,
       recipientHourlyLimit: r.integer('RECIPIENT_HOURLY_LIMIT', 20, { min: 0 }),
       unsubscribe: publicBaseUrl ? { secret: /** @type {string} */ (unsubscribeSecret), baseUrl: publicBaseUrl } : null,
+      maxScheduleDays: r.integer('MAX_SCHEDULE_DAYS', 30, { min: 1, max: 365 }),
+      media: Config.#parsePeer(r, 'MEDIA'),
+      maxAttachmentBytes: r.integer('MAX_ATTACHMENT_BYTES', 10 * 1024 * 1024, { min: 1_024, max: 100 * 1024 * 1024 }),
+      attachmentMimeTypes,
+      webhookOut: Config.#parsePeer(r, 'WEBHOOK_OUT'),
     });
+  }
+
+  /**
+   * `<PREFIX>_URL` + `<PREFIX>_API_KEY` (both or neither; https only unless `ALLOW_INSECURE_URLS=true`)
+   * and `<PREFIX>_TIMEOUT_MS` (default 10 000, 500..30 000). Null when the peer is not configured.
+   * @param {EnvReader} r @param {string} prefix
+   * @returns {{ url: string, apiKey: string, timeoutMs: number }|null}
+   */
+  static #parsePeer(r, prefix) {
+    const url = r.url(`${prefix}_URL`);
+    const apiKey = r.optional(`${prefix}_API_KEY`);
+    if (!url && !apiKey) return null;
+    if (!url || !apiKey) throw new ConfigError(`${prefix}_URL and ${prefix}_API_KEY must be set together`);
+    if (apiKey.length < Config.MIN_SECRET_LENGTH) throw new ConfigError(`${prefix}_API_KEY must be at least ${Config.MIN_SECRET_LENGTH} characters`);
+    return { url, apiKey, timeoutMs: r.integer(`${prefix}_TIMEOUT_MS`, 10_000, { min: 500, max: 30_000 }) };
   }
 
   /**

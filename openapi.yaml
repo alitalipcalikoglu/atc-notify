@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: atc-notify
-  version: 1.1.0
+  version: 1.2.0
   description: >-
     Notification service for the atc-web platform: accepts email messages over HTTP, persists them to a durable queue, and delivers them asynchronously through a separate
     worker process. Callers poll message status by id or list; delivery is never synchronous with
@@ -139,11 +139,22 @@ paths:
         `Idempotent-Replayed: true`); reusing it with a different channel or payload is
         `409 IDEMPOTENCY_MISMATCH` — the key is not a slot to overwrite.
 
-        **State machine**: `queued -> processing -> sent | failed`. A `failed` message is retryable
-        exactly once per call via `POST /v1/messages/{id}/retry` (full attempt-budget reset, not
-        automatic); there is no cancel/abort endpoint. Automatic retries use exponential backoff
+        **State machine**: `[scheduled ->] queued -> processing -> sent | failed`, and
+        `scheduled | queued -> cancelled` through `DELETE /v1/messages/{id}`. A `failed` message is
+        retryable via `POST /v1/messages/{id}/retry` (full attempt-budget reset, not automatic) or in
+        bulk via `POST /v1/messages/retry`. Automatic retries use exponential backoff
         with jitter (`BACKOFF_BASE_MS`, default 5000ms; `BACKOFF_CAP_MS`, default 3600000ms) up to
         `MAX_ATTEMPTS` attempts (default 8) before a message is settled as `failed`.
+
+        **Scheduling**: `sendAt` (ISO 8601) in the future makes the message `scheduled`; the worker
+        takes it at that time. At most `MAX_SCHEDULE_DAYS` (default 30) ahead, otherwise `400`. A past
+        `sendAt` sends at once.
+
+        **Attachments**: `attachments[].mediaId` names files in atc-media, fetched by the worker at
+        send time (needs `MEDIA_URL` + `MEDIA_API_KEY`, else `400 ATTACHMENTS_UNAVAILABLE`). Up to 5
+        files, `MAX_ATTACHMENT_BYTES` in total (default 10 MiB), MIME types from `ATTACHMENT_MIME_TYPES`.
+        A file that is missing, deleted, too large or of another type fails the message for good
+        (`lastError` starts with `ATTACHMENT_UNAVAILABLE`), never retried.
 
         **Suppressions**: suppressed addresses are removed from `to`/`cc`/`bcc` and listed in the
         response's `suppressed`; when no `to` address is left the answer is `422 RECIPIENTS_SUPPRESSED`.
@@ -201,7 +212,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '422':
-          description: '`RECIPIENTS_SUPPRESSED` — every `to` address is on the suppression list; `details[].email` names them.'
+          description: '`RECIPIENTS_SUPPRESSED` — every `to` address is on the suppression list; `details[].email` names them. `ATTACHMENTS_UNAVAILABLE` (400) — `attachments` given but this instance has no `MEDIA_URL`.'
           content:
             application/json:
               schema:
@@ -231,14 +242,31 @@ paths:
       summary: List this API key's messages
       description: >-
         Cursor-paginated, newest first (`created_at DESC, id DESC`). Only returns messages created
-        under the caller's own API key. No Fastify `response:` schema is declared for this route at
-        the source level; the shape below is derived directly from the handler's real return value.
+        under the caller's own API key (every key's for an `admin` key). Filters combine with AND:
+        `status`, `template`, `to` (the first recipient address, case-insensitive, indexed),
+        `from` / `to_date` (creation time, inclusive / exclusive).
       tags: [messages]
       parameters:
         - name: status
           in: query
           schema:
             $ref: '#/components/schemas/MessageStatus'
+        - name: template
+          in: query
+          description: Template name.
+          schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,63}$' }
+        - name: to
+          in: query
+          description: First `to` address of the message, case-insensitive.
+          schema: { type: string, format: email, maxLength: 254 }
+        - name: from
+          in: query
+          description: Only messages created at or after this time.
+          schema: { type: string, format: date-time }
+        - name: to_date
+          in: query
+          description: Only messages created before this time.
+          schema: { type: string, format: date-time }
         - name: limit
           in: query
           description: 1-100. Defaults to 20 when omitted.
@@ -314,6 +342,86 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/InternalError'
+
+    delete:
+      operationId: atc-notify.messages.cancel
+      summary: Cancel a message that has not been sent yet
+      description: >-
+        Moves a `scheduled` or `queued` message to `cancelled`; the worker never picks it up and a
+        `message.cancelled` delivery event is written. A message that is `processing` (already with
+        the SMTP server), `sent`, `failed` or `cancelled` answers `409 NOT_CANCELLABLE`. Scoped to
+        the caller's own API key. Needs a key with the `write` grant (`write`, `readwrite`, `admin`).
+      tags: [messages]
+      parameters:
+        - $ref: '#/components/parameters/MessageId'
+      responses:
+        '200':
+          description: The cancelled message.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: '`FORBIDDEN` — a `read` key.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: '`NOT_CANCELLABLE` — the message is not `scheduled` or `queued`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/messages/retry:
+    post:
+      operationId: atc-notify.messages.retryMany
+      summary: Re-queue failed messages in bulk
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      description: >-
+        Re-queues up to `limit` (default 100, max 500) `failed` messages of the caller's key (every
+        key's for `admin`), oldest failure first, optionally only one `template` and only failures
+        since `since`. Each message counts against the send quotas again as a fresh send would; the
+        first one that would break a quota ends the run with `stoppedByQuota: true` and the rest stay
+        `failed`. Call again later for the remainder. Needs the `write` grant.
+      tags: [messages]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetryManyRequest'
+      responses:
+        '200':
+          description: How many messages were re-queued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetryManyResult'
+        '400':
+          description: '`VALIDATION_FAILED` — `status` must be `failed`; malformed `template`, `since` or `limit`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: '`FORBIDDEN` — a `read` key.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/messages/{id}/retry:
     post:
@@ -503,14 +611,15 @@ paths:
       operationId: atc-notify.templates.list
       summary: List email templates
       description: >-
-        The email templates bundled with this service (`TemplateRegistry.withDefaults()`): fixed,
-        code-shipped templates, not operator-configurable. As of this version there are exactly
-        three — `email-verification`, `password-reset`, `generic` — each with its own JSON Schema
-        for the `data` field an email-channel `POST /v1/messages` body must satisfy.
+        Every template a `POST /v1/messages` may name: the three shipped in code
+        (`email-verification`, `password-reset`, `generic`; `source: code`) and the operator
+        templates stored in the database (`source: db`, with their `version`). A database template
+        with the name of a code template replaces it (`overrides: true`) and appears once. Each
+        entry carries the JSON Schema its `data` must satisfy.
       tags: [templates]
       responses:
         '200':
-          description: All templates this instance ships with.
+          description: All templates this instance can render right now.
           headers:
             x-ratelimit-limit: { $ref: '#/components/headers/RateLimitLimit' }
             x-ratelimit-remaining: { $ref: '#/components/headers/RateLimitRemaining' }
@@ -525,6 +634,146 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/InternalError'
+    post:
+      operationId: atc-notify.templates.create
+      summary: Create an operator template
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      description: >-
+        Admin key. Stores version 1 of a template whose strings carry `{{variable}}` placeholders
+        (dot paths allowed, `{{order.total}}`) filled from `data` and escaped on output. Before it is
+        saved the template is rendered with `sample`: the `schema` must compile, `sample` must satisfy
+        it, every placeholder must resolve to a string, number or boolean in `sample`, `subject`,
+        `title` and `appName` must not render empty and a `button.url` must be http(s) once filled;
+        otherwise `400 TEMPLATE_INVALID` with `details[].path`. Using the name of a code template
+        overrides it for every caller. `schema` defaults to `{ "type": "object" }`.
+      tags: [templates]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TemplateCreate'
+      responses:
+        '201':
+          description: The stored template, version 1.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateEnvelope'
+        '400':
+          description: '`VALIDATION_FAILED` (body shape) or `TEMPLATE_INVALID` (does not render with its sample).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: '`FORBIDDEN` — not an admin key.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: '`TEMPLATE_EXISTS` — a database template of this name exists; `PATCH` it.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /v1/templates/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,63}$' }
+    get:
+      operationId: atc-notify.templates.get
+      summary: Get one template
+      description: Any key. A database template comes with its `content`, `sample`, provenance and version history; a code template with its descriptor only.
+      tags: [templates]
+      responses:
+        '200':
+          description: The template.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateDetail'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    patch:
+      operationId: atc-notify.templates.update
+      summary: Publish a new version of an operator template
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      description: >-
+        Admin key. Any of `description`, `schema`, `content`, `sample` (at least one); unchanged
+        fields are copied from the live version. Validated like `POST`. The new version is live for
+        every message accepted from now on; older versions stay on record (`GET` lists them). A code
+        template has no row to patch (`404`): `POST` a template with its name to override it.
+      tags: [templates]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TemplatePatch'
+      responses:
+        '200':
+          description: The new version.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TemplateEnvelope'
+        '400':
+          description: '`VALIDATION_FAILED` or `TEMPLATE_INVALID`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: '`FORBIDDEN` — not an admin key.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    delete:
+      operationId: atc-notify.templates.delete
+      summary: Delete an operator template with all its versions
+      description: >-
+        Admin key. Removes every version. If the name is also a code template, that one renders
+        again from the next message on. Messages already queued with this template fail at send
+        time with `unknown template` unless a code template of the name exists. Code templates
+        cannot be deleted (`404`).
+      tags: [templates]
+      responses:
+        '204':
+          description: Deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: '`FORBIDDEN` — not an admin key.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
 components:
   securitySchemes:
@@ -705,7 +954,39 @@ components:
 
     MessageStatus:
       type: string
-      enum: [queued, processing, sent, failed]
+      enum: [scheduled, queued, processing, sent, failed, cancelled]
+
+    Attachment:
+      type: object
+      additionalProperties: false
+      required: [mediaId]
+      properties:
+        mediaId:
+          type: string
+          pattern: '^fil_[0-9a-z]{6,12}[0-9a-f]{16}$'
+          description: An atc-media file id the worker's `MEDIA_API_KEY` may read.
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Name shown to the recipient; defaults to the file's own name. No path separators or control characters.
+
+    RetryManyRequest:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { const: failed }
+        template: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,63}$' }
+        since: { type: string, format: date-time, description: Only messages that failed at or after this time. }
+        limit: { type: integer, minimum: 1, maximum: 500, default: 100 }
+
+    RetryManyResult:
+      type: object
+      required: [retried, stoppedByQuota]
+      properties:
+        retried: { type: integer }
+        stoppedByQuota: { type: boolean, description: A send quota ended the run early; the remaining messages stay `failed`. }
 
     Message:
       type: object
@@ -725,6 +1006,8 @@ components:
         - createdAt
         - updatedAt
         - sentAt
+        - sendAt
+        - attachments
       properties:
         id:
           type: string
@@ -754,7 +1037,15 @@ components:
         nextAttemptAt:
           type: [string, 'null']
           format: date-time
-          description: Next scheduled delivery attempt. Only set while `status` is `queued`; `null` otherwise.
+          description: Next delivery attempt. Set while `status` is `scheduled` or `queued`; `null` otherwise.
+        sendAt:
+          type: [string, 'null']
+          format: date-time
+          description: The requested delivery time of a scheduled message; `null` for messages sent as soon as possible.
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Attachment'
         lastError:
           type: [string, 'null']
           description: Error from the most recent failed attempt, truncated to 2000 characters.
@@ -834,11 +1125,23 @@ components:
           const: email
         template:
           type: string
-          enum: [email-verification, password-reset, generic]
+          pattern: '^[a-z0-9][a-z0-9-]{1,63}$'
           description: >-
-            Must name a template returned by `GET /v1/templates`. This enum reflects the exact
-            fixed set of templates `TemplateRegistry.withDefaults()` ships as of this version; a
-            future template addition would extend it.
+            Must name a template returned by `GET /v1/templates` — a code template or an operator
+            template — else `400 VALIDATION_FAILED` with `details[0].path = "/template"`. The
+            `if`/`then` branches below describe the `data` of the three code templates; an operator
+            template (or an override of a code one) carries its own schema in `GET /v1/templates`.
+        sendAt:
+          type: string
+          format: date-time
+          description: Deliver at this time instead of now (at most `MAX_SCHEDULE_DAYS` ahead). The message is `scheduled` until then and can be cancelled.
+        attachments:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/Attachment'
+          description: Files from atc-media attached at send time. Needs `MEDIA_URL`.
         to:
           $ref: '#/components/schemas/EmailList'
         cc:
@@ -936,7 +1239,7 @@ components:
 
     TemplateDescriptor:
       type: object
-      required: [name, description, schema]
+      required: [name, description, schema, source, version, overrides]
       properties:
         name:
           type: string
@@ -946,6 +1249,92 @@ components:
           type: object
           description: JSON Schema for this template's `data` field, as used to validate `POST /v1/messages`.
           additionalProperties: true
+        source:
+          type: string
+          enum: [code, db]
+        version:
+          type: [integer, 'null']
+          description: Version of a database template; `null` for a code template.
+        overrides:
+          type: boolean
+          description: A database template that replaces the code template of the same name.
+
+    TemplateContent:
+      type: object
+      additionalProperties: false
+      required: [appName, subject, title, paragraphs]
+      description: Every string may carry `{{variable}}` placeholders filled from `data`; values are escaped on output.
+      properties:
+        appName: { type: string, minLength: 1, maxLength: 200 }
+        subject: { type: string, minLength: 1, maxLength: 500 }
+        title: { type: string, minLength: 1, maxLength: 500 }
+        paragraphs:
+          type: array
+          minItems: 1
+          maxItems: 30
+          items: { type: string, minLength: 1, maxLength: 4000 }
+        button:
+          type: object
+          additionalProperties: false
+          required: [label, url]
+          properties:
+            label: { type: string, minLength: 1, maxLength: 120 }
+            url: { type: string, minLength: 1, maxLength: 2048, description: Must be an absolute http(s) URL once placeholders are filled. }
+        footnote: { type: string, minLength: 1, maxLength: 1000 }
+
+    TemplateCreate:
+      type: object
+      additionalProperties: false
+      required: [name, description, content, sample]
+      properties:
+        name: { type: string, pattern: '^[a-z0-9][a-z0-9-]{1,63}$' }
+        description: { type: string, minLength: 1, maxLength: 500 }
+        schema: { type: object, description: 'JSON Schema for `data`; default `{ "type": "object" }`.' }
+        content: { $ref: '#/components/schemas/TemplateContent' }
+        sample: { type: object, description: Example `data` the template must render with; also what the console shows as a preview. }
+
+    TemplatePatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        description: { type: string, minLength: 1, maxLength: 500 }
+        schema: { type: object }
+        content: { $ref: '#/components/schemas/TemplateContent' }
+        sample: { type: object }
+
+    Template:
+      allOf:
+        - $ref: '#/components/schemas/TemplateDescriptor'
+        - type: object
+          description: A database template adds its editable parts and provenance; a code template has the descriptor only.
+          properties:
+            content: { $ref: '#/components/schemas/TemplateContent' }
+            sample: { type: object }
+            createdBy: { type: string, description: '`key:<id>` of the admin key that published this version.' }
+            createdAt: { type: string, format: date-time }
+
+    TemplateEnvelope:
+      type: object
+      required: [template]
+      properties:
+        template: { $ref: '#/components/schemas/Template' }
+
+    TemplateDetail:
+      type: object
+      required: [template, versions]
+      properties:
+        template: { $ref: '#/components/schemas/Template' }
+        versions:
+          type: array
+          description: Every version of a database template, newest first; empty for a code template.
+          items:
+            type: object
+            required: [version, createdBy, createdAt]
+            properties:
+              version: { type: integer }
+              createdBy: { type: string }
+              createdAt: { type: string, format: date-time }
 
     TemplateList:
       type: object

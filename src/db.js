@@ -90,5 +90,80 @@ export class Database extends CoreDatabase {
     CREATE INDEX bounce_events_at ON bounce_events (at);
     ALTER TABLE messages ADD COLUMN request_hash TEXT;
     `,
+    `
+    -- v1.37: scheduled sends and cancellation widen the status set; the table is rebuilt because
+    -- SQLite cannot alter a CHECK constraint in place (messages has no foreign-key children, so a
+    -- copy-and-rename is safe). Filter columns: template and the first "to" address (lower-cased)
+    -- are copied out of the payload so GET /v1/messages can filter on them through an index.
+    -- send_at: the caller's requested delivery time for a scheduled message (null = immediate).
+    CREATE TABLE messages_v2 (
+      id              TEXT PRIMARY KEY,
+      api_key_id      TEXT NOT NULL,
+      idempotency_key TEXT,
+      channel         TEXT NOT NULL CHECK (channel IN ('email')),
+      payload         TEXT NOT NULL,
+      status          TEXT NOT NULL CHECK (status IN ('scheduled', 'queued', 'processing', 'sent', 'failed', 'cancelled')),
+      attempts        INTEGER NOT NULL DEFAULT 0,
+      max_attempts    INTEGER NOT NULL,
+      next_attempt_at INTEGER NOT NULL,
+      locked_until    INTEGER,
+      last_error      TEXT,
+      provider_id     TEXT,
+      created_at      INTEGER NOT NULL,
+      updated_at      INTEGER NOT NULL,
+      sent_at         INTEGER,
+      owner_token     TEXT,
+      call_started_at INTEGER,
+      request_hash    TEXT,
+      send_at         INTEGER,
+      template        TEXT NOT NULL DEFAULT '',
+      recipient       TEXT NOT NULL DEFAULT ''
+    );
+    INSERT INTO messages_v2 (id, api_key_id, idempotency_key, channel, payload, status, attempts, max_attempts,
+      next_attempt_at, locked_until, last_error, provider_id, created_at, updated_at, sent_at, owner_token,
+      call_started_at, request_hash, send_at, template, recipient)
+      SELECT id, api_key_id, idempotency_key, channel, payload, status, attempts, max_attempts,
+        next_attempt_at, locked_until, last_error, provider_id, created_at, updated_at, sent_at, owner_token,
+        call_started_at, request_hash, NULL,
+        COALESCE(json_extract(payload, '$.template'), ''), lower(COALESCE(json_extract(payload, '$.to[0]'), ''))
+      FROM messages;
+    DROP TABLE messages;
+    ALTER TABLE messages_v2 RENAME TO messages;
+    CREATE UNIQUE INDEX messages_idempotency
+      ON messages (api_key_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+    CREATE INDEX messages_due ON messages (status, next_attempt_at);
+    CREATE INDEX messages_list ON messages (api_key_id, created_at DESC, id DESC);
+    CREATE INDEX messages_retention ON messages (status, updated_at);
+    CREATE INDEX messages_template ON messages (template, created_at DESC, id DESC);
+    CREATE INDEX messages_recipient ON messages (recipient, created_at DESC, id DESC);
+
+    -- Operator templates: one row per version, the highest version of a name is the live one. A DB
+    -- template overrides the code template of the same name. content/schema/sample are JSON.
+    CREATE TABLE templates (
+      name        TEXT NOT NULL,
+      version     INTEGER NOT NULL,
+      description TEXT NOT NULL,
+      schema      TEXT NOT NULL,
+      content     TEXT NOT NULL,
+      sample      TEXT NOT NULL,
+      created_by  TEXT NOT NULL,
+      created_at  INTEGER NOT NULL,
+      PRIMARY KEY (name, version)
+    );
+
+    -- Delivery status events for atc-webhook-out, written in the same transaction as the state
+    -- change and delivered later by the publisher (at-least-once; the seq is the idempotency key).
+    CREATE TABLE outbox (
+      seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+      type       TEXT NOT NULL,
+      data       TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      next_at    INTEGER NOT NULL,
+      attempts   INTEGER NOT NULL DEFAULT 0,
+      sent_at    INTEGER,
+      last_error TEXT
+    );
+    CREATE INDEX outbox_due ON outbox (sent_at, next_at);
+    `,
   ];
 }

@@ -21,7 +21,7 @@ pm2 save && pm2 startup        # survive reboots
 pm2 reload notify              # restart after a deploy: waits for the app's ready signal
 ```
 
-`kill_timeout` is 80 s so in-flight deliveries and the audit drain finish before PM2 escalates to SIGKILL (the derivation is in the ecosystem file and in `docs/READINESS.md`). Keep `instances: 1`: the delivery worker runs in-process and one SQLite file expects one writer.
+`kill_timeout` is 120 s so in-flight deliveries (attachment fetch + SMTP), the outbox push to atc-webhook-out and the audit drain finish before PM2 escalates to SIGKILL (the derivation is in the ecosystem file and in `docs/READINESS.md`). Keep `instances: 1`: the delivery worker runs in-process and one SQLite file expects one writer.
 
 Production with Docker:
 
@@ -67,22 +67,30 @@ Required: `NOTIFY_API_KEYS`, `SMTP_URL`, `SMTP_FROM`.
 - `NOTIFY_API_KEYS` is `id:secret[:role],…`. Each secret must be at least 32 characters. The id scopes messages: a caller only sees messages it created, except an `admin` key, which sees every key's. Roles (the platform scheme): `readwrite` (default), `read` (cannot send or retry), `write` (sends and retries, cannot list or fetch), `admin`. A key without the role gets `403 FORBIDDEN` before the body is validated. See [examples/keys-and-roles.md](examples/keys-and-roles.md).
 - `SMTP_URL` is a nodemailer connection URL such as `smtps://user:pass@host:465`. `json:` logs mails instead of sending (development).
 - `TLS_CERT_PATH` / `TLS_KEY_PATH` enable native HTTPS; both or neither.
-- `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is the shutdown budget for delivering the audit backlog. The force-exit budget is the SMTP worst case (50 000) + `AUDIT_DRAIN_MS` + 10 000 = 65 000 ms by default; PM2's `kill_timeout` (80 000) must stay above it, see [docs/READINESS.md](docs/READINESS.md).
+- `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is the shutdown budget for delivering the audit backlog. The force-exit budget is the delivery worst case (30 000 attachment fetch + 50 000 SMTP) + `WEBHOOK_OUT_TIMEOUT_MS` (when delivery events are on) + `AUDIT_DRAIN_MS` + 10 000 = 105 000 ms with the defaults; PM2's `kill_timeout` (120 000) must stay above it, see [docs/READINESS.md](docs/READINESS.md).
+- `MAX_SCHEDULE_DAYS` (default `30`): how far ahead a message's `sendAt` may lie.
+- `MEDIA_URL` + `MEDIA_API_KEY` (both or neither): atc-media, where `attachments[].mediaId` files are fetched from at send time with `MEDIA_TIMEOUT_MS` (default `10000`) per request; without them a message with attachments is refused (`400 ATTACHMENTS_UNAVAILABLE`). The key must be allowed to read the callers' files: an `admin` key of atc-media, or the one key every caller uploads with. `MAX_ATTACHMENT_BYTES` (default 10 MiB) caps a message's attachments together; `ATTACHMENT_MIME_TYPES` (comma list) replaces the default allowed types (PDF, PNG, JPEG, GIF, WebP, text, CSV, ZIP, DOCX, XLSX).
+- `WEBHOOK_OUT_URL` + `WEBHOOK_OUT_API_KEY` (both or neither; a `publish` key of atc-webhook-out): delivery status events `message.sent|failed|cancelled|bounced` are written to an outbox with the state change and pushed to atc-webhook-out every 2 s by the process that runs the worker, `WEBHOOK_OUT_TIMEOUT_MS` (default `10000`) per push. See [examples/delivery-events.md](examples/delivery-events.md).
+- https only for every outbound URL (`MEDIA_URL`, `WEBHOOK_OUT_URL`, `AUDIT_URL`, `PUBLIC_BASE_URL`); `ALLOW_INSECURE_URLS=true` allows http for a local install.
 
 ## API
 
-Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Errors are JSON: `{ "error": { "code", "message", "details?" } }`. Error codes: `VALIDATION_FAILED`, `INVALID_CURSOR`, `RECIPIENTS_SUPPRESSED`, `UNSUBSCRIBE_UNAVAILABLE` (400); `UNAUTHORIZED`, `INVALID_SIGNATURE` (401); `FORBIDDEN` (403); `NOT_FOUND` (404); `NOT_RETRYABLE`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RATE_LIMITED`, `QUOTA_EXCEEDED` (429). Full contract: [openapi.yaml](openapi.yaml).
+Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Errors are JSON: `{ "error": { "code", "message", "details?" } }`. Error codes: `VALIDATION_FAILED`, `INVALID_CURSOR`, `UNSUBSCRIBE_UNAVAILABLE`, `ATTACHMENTS_UNAVAILABLE`, `TEMPLATE_INVALID` (400); `UNAUTHORIZED`, `INVALID_SIGNATURE` (401); `FORBIDDEN` (403); `NOT_FOUND` (404); `NOT_RETRYABLE`, `NOT_CANCELLABLE`, `TEMPLATE_EXISTS`, `IDEMPOTENCY_MISMATCH`, `IDEMPOTENCY_IN_PROGRESS` (409); `RECIPIENTS_SUPPRESSED` (422); `RATE_LIMITED`, `QUOTA_EXCEEDED` (429). Full contract: [openapi.yaml](openapi.yaml).
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | Liveness. No auth. |
 | GET | `/ready` | Readiness: database and SMTP reachable (cached 30 s). No auth. |
 | GET | `/v1/info` | Service identity: version, API version, real capabilities, schema version, service-core version. No auth. |
-| POST | `/v1/messages` | Enqueue. `202` with the message, or `200` on an idempotent replay. `transactional: true` (readwrite/admin keys) marks account mail that unsubscribed or complaining addresses still receive. |
-| GET | `/v1/messages` | List own messages (every key's for an `admin` key), newest first. Query: `status`, `limit` (1-100), `cursor`. |
+| POST | `/v1/messages` | Enqueue. `202` with the message, or `200` on an idempotent replay. `transactional: true` (readwrite/admin keys) marks account mail that unsubscribed or complaining addresses still receive. `sendAt` schedules for later; `attachments[]` names atc-media files. |
+| GET | `/v1/messages` | List own messages (every key's for an `admin` key), newest first. Query: `status`, `template`, `to` (first recipient), `from` / `to_date` (created between), `limit` (1-100), `cursor`. |
 | GET | `/v1/messages/:id` | Delivery status. |
+| DELETE | `/v1/messages/:id` | Cancel a `scheduled` or `queued` message. `409 NOT_CANCELLABLE` for other states. |
 | POST | `/v1/messages/:id/retry` | Re-queue a `failed` message. `409` for other states. |
-| GET | `/v1/templates` | Email templates with their JSON Schemas. |
+| POST | `/v1/messages/retry` | Bulk retry `{ status: "failed", template?, since?, limit? }` (max 500), oldest failure first; stops at the first quota hit (`stoppedByQuota`). |
+| GET | `/v1/templates` | Every template with its JSON Schema: code templates and operator templates (`source`, `version`, `overrides`). |
+| GET | `/v1/templates/:name` | One template; an operator template with `content`, `sample` and its version history. |
+| POST / PATCH / DELETE | `/v1/templates[/:name]` | Admin key. Create an operator template, publish a new version, delete every version. Validated by rendering with `sample` (`400 TEMPLATE_INVALID`). |
 | GET / POST | `/v1/suppressions` | Admin key. List (`q`, `limit`, `cursor`, totals per reason) or add `{ email, reason?, note? }`. |
 | GET / DELETE | `/v1/suppressions/:email` | Admin key. Look up; allow mail again. |
 | POST | `/v1/suppressions/events` | Admin key. Bounce and complaint reports `{ events: [{ type, email, permanent?, detail? }] }`. |
@@ -102,19 +110,26 @@ Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Error
 }
 ```
 
-`data` is validated against the template's schema before the message is queued; a mismatch returns `400` with the failing path. Templates ship with the service (`src/templates/`), callers never send HTML. Included templates: `email-verification`, `password-reset`, `generic`. All support `locale: "tr" | "en"` (default `tr`).
+`data` is validated against the template's schema before the message is queued; a mismatch returns `400` with the failing path. Callers never send HTML. Templates come from two places:
 
-Adding a template: subclass `EmailTemplate` in `src/templates/<name>.js` (override `name`, `description`, `schema`, `subject()`, `layout()`) and add an instance in `TemplateRegistry.withDefaults()`. `layout()` returns plain strings; `Layout` escapes every value on output.
+- Code templates ship with the service (`src/templates/`): `email-verification`, `password-reset`, `generic`. All support `locale: "tr" | "en"` (default `tr`). Adding one: subclass `EmailTemplate` in `src/templates/<name>.js` (override `name`, `description`, `schema`, `subject()`, `layout()`) and add an instance in `TemplateRegistry.withDefaults()`.
+- Operator templates live in the database (`POST /v1/templates`, admin key): a `content` of `appName`, `subject`, `title`, `paragraphs[]`, optional `button` and `footnote`, with `{{variable}}` placeholders filled from `data` (dot paths allowed), a JSON `schema` for `data` and a `sample` the template must render with before it is saved. Every change is a new version; an operator template with the name of a code template overrides it without a deploy. See [examples/templates.md](examples/templates.md).
+
+`layout()` returns plain strings and placeholders are plain substitutions; `Layout` escapes every value on output, so neither kind of template can inject markup.
 
 ### Message lifecycle
 
-`queued` → `processing` → `sent` | `failed`.
+`scheduled` → `queued` → `processing` → `sent` | `failed`; `scheduled` and `queued` → `cancelled` on `DELETE`.
+
+- `sendAt` in the future makes the message `scheduled`; the worker claims it when the time comes (at most `MAX_SCHEDULE_DAYS` ahead). A past `sendAt` is sent at once.
+- `DELETE /v1/messages/:id` cancels a message the worker has not taken yet; a `processing` message is already with the SMTP server and cannot be stopped.
+- `attachments` are fetched from atc-media right before the SMTP conversation, all of them within 30 s and `MAX_ATTACHMENT_BYTES` together; a missing, deleted, disallowed or oversized file fails the message for good (`lastError` starts with `ATTACHMENT_UNAVAILABLE`).
 
 - A rolling pool keeps up to `WORKER_CONCURRENCY` messages in flight at any time — a slot freed by one finishing send is refilled immediately, not held idle until a whole claimed batch finishes (Stage 6 fix: was previously `Promise.all` over a fixed batch, so one slow send idled the rest of the pool).
 - Failures retry with exponential backoff and jitter (`BACKOFF_BASE_MS` doubling up to `BACKOFF_CAP_MS`) until `MAX_ATTEMPTS`.
 - Permanent failures stop immediately: SMTP 5xx replies other than 552.
 - A message claimed longer than `LOCK_TTL_MS` without a heartbeat (crash, or an event-loop stall long enough to miss every renewal) is reclaimed as a failed attempt — costs an attempt and follows the normal backoff/exhaustion schedule, same as any other failure (Stage 6: previously a free reset with no attempt cost). A heartbeat renews the lock every `HEARTBEAT_MS` while a send is genuinely still in flight, so an ordinary slow send never loses its lock on its own.
-- `sent` and `failed` rows are deleted after `RETENTION_DAYS`.
+- `sent`, `failed` and `cancelled` rows are deleted after `RETENTION_DAYS`; so are delivered outbox events.
 - The `Idempotency-Key` header is unique per API key for as long as the message row lives; a repeat with the SAME channel and payload returns the original message (`200`, `Idempotent-Replayed: true`) instead of sending twice. A repeat with a DIFFERENT channel or payload is a `409 IDEMPOTENCY_MISMATCH` — the key identifies one logical send, not a slot to overwrite. Other POSTs (retry, suppressions) take the same header with the platform's 24 h replay window.
 - Ids: messages are `msg_<time><random>`, the platform's one id format; every list answers `{ items, nextCursor }`.
 
@@ -131,8 +146,10 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `NotifyApi`, `MessageView` | `src/app.js` | Fastify routes, schemas, error mapping |
 | `ApiKeyAuth` | `src/auth.js` | Bearer key hook |
 | `Worker` | `src/worker.js` | Delivery loop and maintenance |
-| `Channel` → `EmailChannel` | `src/channels/` | Outbound SMTP delivery, retry classification |
-| `EmailTemplate` → concrete templates, `Layout`, `TemplateRegistry` | `src/templates/` | Escaped rendering, schema per template |
+| `Channel` → `EmailChannel` | `src/channels/` | Outbound SMTP delivery, attachment fetching, retry classification |
+| `EmailTemplate` → concrete templates, `DbTemplate`, `Layout`, `TemplateRegistry`, `TemplateStore` | `src/templates/` | Escaped rendering, schema per template, operator templates with versions |
+| `Outbox`, `WebhookPublisher` | `src/outbox.js`, `src/net/webhook-publisher.js` | Delivery status events, at-least-once push to atc-webhook-out |
+| `MediaClient`, `AttachmentError` | `src/net/media-client.js` | Attachment bytes from atc-media with size and type checks |
 | `Html` | `src/html.js` | Static escaping helpers |
 
 ## Security notes
@@ -141,7 +158,8 @@ Class-based; dependencies are injected through constructors, `src/application.js
 - API secrets are compared in constant time; every configured key is checked so timing does not reveal which one matched.
 - Rate limit per API key (`RATE_LIMIT_MAX` per minute) and send quotas that bound a stolen key: `DAILY_SEND_LIMIT` (recipients per key per UTC day, `KEY_DAILY_LIMIT=id=n` per key) and `RECIPIENT_HOURLY_LIMIT` (mails per address per hour, default 20); `429 QUOTA_EXCEEDED` with `Retry-After`.
 - Suppression list: hard bounces and complaints suppress an address at once, soft bounces after `SOFT_BOUNCE_LIMIT`; unsubscribes and manual entries too. Suppressed addresses are removed at acceptance (`422 RECIPIENTS_SUPPRESSED` when no `to` is left) and again right before sending. Transactional mail (`transactional: true`: password resets, verification, MFA and new-device notices from atc-auth, the console's sends) bypasses `unsubscribe` and `complaint` entries so an account never becomes unreachable, but still never goes to a bounced or operator-suppressed address; only `readwrite` and `admin` keys may set the flag. The bounce hook is HMAC-signed with a five-minute window; unsubscribe tokens are HMACs of the address, and a GET never unsubscribes (link scanners).
-- Template data is escaped on output; button URLs must be `http(s)`; subjects are collapsed to one line to prevent header injection.
+- Template data is escaped on output; button URLs must be `http(s)`; subjects are collapsed to one line to prevent header injection. Operator templates are plain substitutions into the same layout and are rendered with their sample before they are saved, so a template that drops its button URL or renders an empty subject is refused.
+- Attachments are fetched only through `MEDIA_URL` (never a caller-supplied URL), only for files whose record passes the MIME allow list and the byte budget, with redirects refused and a 30 s bound on the whole phase. Delivery events never carry template `data`.
 - Request bodies are capped at `BODY_LIMIT` bytes; unknown fields are rejected.
 - Template `data` is never returned by the API (it may contain personal data). Logs redact `Authorization`.
 - Container runs as the unprivileged `node` user.
@@ -149,7 +167,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 ## Out of scope by design
 
 - SMS and push channels: these need a provider account; add a channel module next to `src/channels/` when one is chosen.
-- Attachments: the service sends templated messages only. Send a link instead.
+- Attachments from anywhere but atc-media: a caller uploads the file to atc-media first and names its id; notify never accepts bytes or URLs.
 - Provider-specific bounce formats (SES/SNS, SendGrid, Postmark, …): the hook takes one neutral format; translate in a small relay or post through `POST /v1/suppressions/events`.
 - True multi-host distribution: every process (API or worker, however many) must reach the same `DB_PATH` file on one host — there is no network-shared queue. Move to a server database if you need horizontal scaling across hosts.
 
@@ -200,6 +218,8 @@ continued with a fresh span-id; untrusted or malformed, a fresh trace is started
 [OBSERVABILITY.md](../atc-stack/docs/OBSERVABILITY.md). Outbound SMTP sends carry
 `X-Notify-Id` but no request-id or trace header. See
 [docs/READINESS.md](docs/READINESS.md) for the full contract.
+
+`notify_outbox{state="pending|dead"}` counts delivery events waiting for atc-webhook-out and events given up on after 20 attempts; a growing `pending` means atc-webhook-out is unreachable.
 
 Audit forwarding is observable too: `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}` and `audit_forward_pending`. A rising `dropped`, or a `pending` that does not drain, means audit events are being lost or delayed; alert on it.
 

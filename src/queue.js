@@ -82,7 +82,10 @@ class Cursor {
 export class Queue {
   static COLUMNS = `id, api_key_id, idempotency_key, channel, payload, status, attempts, max_attempts,
     next_attempt_at, locked_until, last_error, provider_id, created_at, updated_at, sent_at, owner_token,
-    call_started_at, request_hash`;
+    call_started_at, request_hash, send_at, template, recipient`;
+
+  /** Statuses a message can still be taken out of the queue from. */
+  static CANCELLABLE = /** @type {const} */ (['queued', 'scheduled']);
 
   /**
    * @param {Database} db
@@ -97,15 +100,15 @@ export class Queue {
     this.stmt = {
       insert: db.prepare(`
         INSERT INTO messages (id, api_key_id, idempotency_key, channel, payload, status, attempts,
-          max_attempts, next_attempt_at, created_at, updated_at, request_hash)
-        VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)
+          max_attempts, next_attempt_at, created_at, updated_at, request_hash, send_at, template, recipient)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (api_key_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`),
       byIdempotency: db.prepare(`SELECT ${C} FROM messages WHERE api_key_id = ? AND idempotency_key = ?`),
       byId: db.prepare(`SELECT ${C} FROM messages WHERE id = ? AND (? IS NULL OR api_key_id = ?)`),
       claim: db.prepare(`
         UPDATE messages SET status = 'processing', locked_until = ?, owner_token = ?, updated_at = ?
         WHERE id IN (
-          SELECT id FROM messages WHERE status = 'queued' AND next_attempt_at <= ?
+          SELECT id FROM messages WHERE status IN ('queued', 'scheduled') AND next_attempt_at <= ?
           ORDER BY next_attempt_at, created_at LIMIT ?
         )
         RETURNING ${C}`),
@@ -127,7 +130,11 @@ export class Queue {
         WHERE id = ? AND status = 'processing' AND owner_token = ?
         RETURNING ${C}`),
       processingCount: db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE status = 'processing'`),
-      purge: db.prepare(`DELETE FROM messages WHERE status IN ('sent', 'failed') AND updated_at < ?`),
+      purge: db.prepare(`DELETE FROM messages WHERE status IN ('sent', 'failed', 'cancelled') AND updated_at < ?`),
+      cancel: db.prepare(`
+        UPDATE messages SET status = 'cancelled', locked_until = NULL, owner_token = NULL, updated_at = ?
+        WHERE id = ? AND (? IS NULL OR api_key_id = ?) AND status IN ('queued', 'scheduled')
+        RETURNING ${C}`),
       retry: db.prepare(`
         UPDATE messages SET status = 'queued', attempts = 0, next_attempt_at = ?, last_error = NULL, updated_at = ?
         WHERE id = ? AND (? IS NULL OR api_key_id = ?) AND status = 'failed'
@@ -143,7 +150,7 @@ export class Queue {
    * DIFFERENT channel or payload, it's a conflict — the key identifies one logical send, not a
    * slot to overwrite — and throws {@link IdempotencyConflictError} rather than silently
    * succeeding with the original (stale) content.
-   * @param {{ apiKeyId: string, idempotencyKey?: string|null, channel: 'email', payload: object, requestHash?: string|null }} input  `requestHash`: hash of the caller's body as sent, compared on a replay instead of the stored payload (which the suppression list may have changed since).
+   * @param {{ apiKeyId: string, idempotencyKey?: string|null, channel: 'email', payload: { template: string, to: string[], [k: string]: unknown }, requestHash?: string|null, sendAt?: number|null }} input  `requestHash`: hash of the caller's body as sent, compared on a replay instead of the stored payload (which the suppression list may have changed since). `sendAt` in the future makes the row `scheduled` until then.
    * @param {number} [now]
    * @returns {{ row: MessageRow, created: boolean }}
    */
@@ -151,8 +158,10 @@ export class Queue {
     const id = Ids.create('msg');
     const key = input.idempotencyKey ?? null;
     const payloadJson = JSON.stringify(input.payload);
+    const sendAt = input.sendAt != null && input.sendAt > now ? input.sendAt : null;
     const result = this.stmt.insert.run(
-      id, input.apiKeyId, key, input.channel, payloadJson, this.maxAttempts, now, now, now, input.requestHash ?? null,
+      id, input.apiKeyId, key, input.channel, payloadJson, sendAt === null ? 'queued' : 'scheduled', this.maxAttempts, sendAt ?? now, now, now, input.requestHash ?? null,
+      sendAt, input.payload.template, (input.payload.to[0] ?? '').toLowerCase(),
     );
     if (result.changes === 1) {
       return { row: /** @type {MessageRow} */ (this.stmt.byId.get(id, input.apiKeyId, input.apiKeyId)), created: true };
@@ -322,8 +331,20 @@ export class Queue {
   }
 
   /**
+   * Take a message out of the queue before it is sent. Only `queued` and `scheduled` rows can go;
+   * a `processing` one is already with the SMTP server.
+   * @param {string} id
+   * @param {string|null} apiKeyId  Null = any key's message (admin keys).
+   * @param {number} [now]
+   * @returns {MessageRow|undefined} Undefined if not found or not cancellable.
+   */
+  cancel(id, apiKeyId, now = Date.now()) {
+    return /** @type {MessageRow[]} */ (this.stmt.cancel.all(now, id, apiKeyId, apiKeyId))[0];
+  }
+
+  /**
    * Cursor-paginated listing, newest first.
-   * @param {{ apiKeyId: string|null, status?: MessageStatus, limit: number, cursor?: string }} q   `apiKeyId` null lists every key's messages.
+   * @param {{ apiKeyId: string|null, status?: MessageStatus, template?: string, recipient?: string, from?: number, to?: number, limit: number, cursor?: string }} q   `apiKeyId` null lists every key's messages. `recipient` matches the first `to` address (case-insensitive); `from`/`to` bound `created_at` (epoch ms, inclusive / exclusive).
    * @returns {{ items: MessageRow[], nextCursor: string|null }}
    */
   list(q) {
@@ -336,6 +357,10 @@ export class Queue {
       where.push('status = ?');
       params.push(q.status);
     }
+    if (q.template) { where.push('template = ?'); params.push(q.template); }
+    if (q.recipient) { where.push('recipient = ?'); params.push(q.recipient.toLowerCase()); }
+    if (q.from !== undefined) { where.push('created_at >= ?'); params.push(q.from); }
+    if (q.to !== undefined) { where.push('created_at < ?'); params.push(q.to); }
     if (q.cursor) {
       const c = Cursor.decode(q.cursor);
       where.push('(created_at < ? OR (created_at = ? AND id < ?))');
@@ -362,9 +387,25 @@ export class Queue {
     return /** @type {MessageRow[]} */ (this.stmt.retry.all(now, now, id, apiKeyId, apiKeyId))[0];
   }
 
+  /**
+   * Failed messages a bulk retry may re-queue, oldest failure first.
+   * @param {{ apiKeyId: string|null, template?: string, since?: number, limit: number }} q  `since`: only messages that failed (were last updated) at or after this epoch ms.
+   * @returns {MessageRow[]}
+   */
+  failedCandidates(q) {
+    const where = ["status = 'failed'"];
+    /** @type {(string|number)[]} */
+    const params = [];
+    if (q.apiKeyId !== null) { where.push('api_key_id = ?'); params.push(q.apiKeyId); }
+    if (q.template) { where.push('template = ?'); params.push(q.template); }
+    if (q.since !== undefined) { where.push('updated_at >= ?'); params.push(q.since); }
+    params.push(q.limit);
+    return /** @type {MessageRow[]} */ (this.db.prepare(`SELECT ${Queue.COLUMNS} FROM messages WHERE ${where.join(' AND ')} ORDER BY updated_at, id LIMIT ?`).all(...params));
+  }
+
   /** @returns {Record<MessageStatus, number> & { oldestQueuedAgeMs: number }} */
   stats(now = Date.now()) {
-    const counts = { queued: 0, processing: 0, sent: 0, failed: 0 };
+    const counts = { scheduled: 0, queued: 0, processing: 0, sent: 0, failed: 0, cancelled: 0 };
     for (const r of /** @type {{ status: MessageStatus, n: number }[]} */ (this.stmt.counts.all())) counts[r.status] = r.n;
     const oldest = /** @type {{ t: number|null }} */ (this.stmt.oldestQueued.get());
     return { ...counts, oldestQueuedAgeMs: oldest.t === null ? 0 : Math.max(0, now - oldest.t) };

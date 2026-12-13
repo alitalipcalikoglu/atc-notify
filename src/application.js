@@ -7,8 +7,12 @@ import { EmailChannel } from './channels/email.js';
 import { Config } from './config.js';
 import { Database } from './db.js';
 import { HeartbeatStore } from './heartbeat-store.js';
+import { MediaClient } from './net/media-client.js';
+import { WebhookPublisher } from './net/webhook-publisher.js';
+import { Outbox } from './outbox.js';
 import { Backoff, Queue } from './queue.js';
 import { TemplateRegistry } from './templates/registry.js';
+import { TemplateStore } from './templates/template-store.js';
 import { Worker } from './worker.js';
 import { SendQuota } from './send-quota.js';
 import { SuppressionStore } from './suppressions.js';
@@ -27,6 +31,9 @@ import { UnsubscribeLinks } from './unsubscribe.js';
  * role needed no readiness/stats rework beyond the additive `worker_heartbeat` presence signal.
  */
 export class Application {
+  /** How often due outbox events are pushed to atc-webhook-out. */
+  static PUBLISH_MS = 2_000;
+
   /**
    * @param {Config} config
    * @param {{ role?: Role }} [opts]
@@ -43,11 +50,22 @@ export class Application {
       lockTtlMs: config.lockTtlMs,
       backoff: new Backoff(config.backoffBaseMs, config.backoffCapMs),
     });
-    this.templates = TemplateRegistry.withDefaults();
+    this.templateStore = new TemplateStore(this.db);
+    this.templates = TemplateRegistry.withDefaults(this.templateStore);
     this.suppressions = new SuppressionStore(this.db, { softBounceLimit: config.softBounceLimit });
     this.quota = new SendQuota(this.db, { dailyDefault: config.dailySendLimit, perKey: config.keyDailyLimits, recipientHourly: config.recipientHourlyLimit });
     this.unsubscribe = config.unsubscribe ? new UnsubscribeLinks(config.unsubscribe) : null;
-    this.channels = [new EmailChannel({ templates: this.templates, from: config.smtpFrom, smtpUrl: config.smtpUrl, unsubscribe: this.unsubscribe })];
+    this.outbox = new Outbox(this.db);
+    this.publisher = config.webhookOut ? new WebhookPublisher(config.webhookOut) : null;
+    /** The outbox delivery pass in flight, awaited at shutdown. @type {Promise<unknown>} */
+    this.publishing = Promise.resolve();
+    /** @type {NodeJS.Timeout|null} */
+    this.publishTimer = null;
+    this.media = config.media ? new MediaClient(config.media) : null;
+    this.channels = [new EmailChannel({
+      templates: this.templates, from: config.smtpFrom, smtpUrl: config.smtpUrl, unsubscribe: this.unsubscribe,
+      media: this.media, attachmentLimits: { maxBytes: config.maxAttachmentBytes, mimeTypes: config.attachmentMimeTypes },
+    })];
     /** @type {import('fastify').FastifyInstance|null} */
     this.app = null;
     /** @type {Worker|null} */
@@ -82,8 +100,10 @@ export class Application {
 
     // Stage 6.1: the worst-case duration of one real call — not LOCK_TTL_MS (the lease TTL, now
     // decoupled from call duration by the heartbeat) — is what bounds both the worker's own drain
-    // wait and the process-wide force-exit timer below.
-    const callCeilingMs = EmailChannel.SMTP_WORST_CASE_MS;
+    // wait and the process-wide force-exit timer below. v1.37: a delivery may first fetch
+    // attachments (bounded by ATTACHMENT_WORST_CASE_MS), and an outbox delivery to atc-webhook-out
+    // in flight at shutdown adds its own timeout.
+    const callCeilingMs = Application.callCeilingMs(config);
     const { drainMs, forceExitMs } = config.shutdownTimers(callCeilingMs);
 
     if (runsWorker) {
@@ -93,6 +113,7 @@ export class Application {
         channels: this.channels,
         suppressions: this.suppressions,
         quota: this.quota,
+        outbox: this.outbox,
         log: log.child({ component: 'worker' }),
         options: { concurrency: config.workerConcurrency, pollMs: config.workerPollMs, retentionDays: config.retentionDays, heartbeatMs: config.heartbeatMs, drainMs },
       });
@@ -102,7 +123,7 @@ export class Application {
     const steps = [];
 
     if (runsApi) {
-      const api = new NotifyApi({ config, audit: this.audit, queue: this.queue, presence: this.presence, templates: this.templates, channels: this.channels, suppressions: this.suppressions, quota: this.quota, unsubscribe: this.unsubscribe, version: this.version });
+      const api = new NotifyApi({ config, audit: this.audit, queue: this.queue, presence: this.presence, templates: this.templates, templateStore: this.templateStore, channels: this.channels, suppressions: this.suppressions, quota: this.quota, unsubscribe: this.unsubscribe, outbox: this.outbox, version: this.version });
       const app = await api.build();
       this.app = app;
       log = app.log;
@@ -120,6 +141,8 @@ export class Application {
     if (this.app) steps.push(() => this.app?.close());
     if (this.worker) steps.push(() => /** @type {Worker} */ (this.worker).stop());
     steps.push(() => { for (const ch of this.channels) ch.close(); });
+    // The outbox publisher runs where the worker runs; the pass in flight finishes (bounded by WEBHOOK_OUT_TIMEOUT_MS) before audit drains.
+    steps.push(async () => { if (this.publishTimer) clearInterval(this.publishTimer); this.publishTimer = null; await this.publishing; });
     steps.push(async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; the remaining events are lost'); });
     steps.push(() => this.audit.close());
     steps.push(() => this.db.close());
@@ -141,6 +164,28 @@ export class Application {
       log.info({ role }, 'worker-only process: no HTTP listener');
     }
     if (this.worker) this.worker.start();
+    if (runsWorker && this.publisher) {
+      const publisher = this.publisher;
+      const publishLog = log.child({ component: 'outbox' });
+      let busy = false;
+      const publish = () => {
+        if (busy) return;
+        busy = true;
+        this.publishing = this.outbox.publishDue(publisher, publishLog).catch((err) => publishLog.error({ err }, 'outbox delivery failed')).finally(() => { busy = false; });
+      };
+      this.publishTimer = setInterval(publish, Application.PUBLISH_MS);
+      this.publishTimer.unref();
+      publish();
+    }
     if (process.send) process.send('ready'); // PM2 wait_ready
+  }
+
+  /**
+   * The longest operation shutdown may have to wait for: one delivery (attachments + SMTP) plus,
+   * when delivery events are on, one outbox push to atc-webhook-out.
+   * @param {Config} config
+   */
+  static callCeilingMs(config) {
+    return EmailChannel.WORST_CASE_MS + (config.webhookOut?.timeoutMs ?? 0);
   }
 }

@@ -121,10 +121,13 @@ needing to record an audit event could queue it into an already-flushed, already
 
 On success: `process.exit(0)`; an unhandled rejection runs the same steps and exits 1. Force-exit
 timeout: a `setTimeout(...).unref()` set to `callCeilingMs + AUDIT_DRAIN_MS + 10_000`, where
-`callCeilingMs = EmailChannel.SMTP_WORST_CASE_MS` — `50_000 + 5_000 + 10_000 = 65_000` ms by default
-(`test/shutdown.test.js` checks that PM2's `kill_timeout` stays above it). The worker's
+`callCeilingMs = Application.callCeilingMs(config) = EmailChannel.WORST_CASE_MS + WEBHOOK_OUT_TIMEOUT_MS`
+— `80_000 + 5_000 + 10_000 = 95_000` ms without delivery events, `105_000` with them at the default
+`WEBHOOK_OUT_TIMEOUT_MS` (`test/shutdown.test.js` checks that PM2's `kill_timeout` stays above both).
+`EmailChannel.WORST_CASE_MS` is `ATTACHMENT_WORST_CASE_MS (30_000)`, the hard bound on fetching a
+message's attachments from atc-media, plus `SMTP_WORST_CASE_MS (50_000)`. The worker's
 own `drainMs` (previous step) uses the same `callCeilingMs`, plus a smaller margin:
-`callCeilingMs + 5_000` — `55_000` ms — so the drain timeout always fires first and the
+`callCeilingMs + 5_000` — `85_000` ms by default — so the drain timeout always fires first and the
 remaining shutdown steps (channel close, audit flush, DB close) get a chance to run before the
 force-exit timer hard-kills the process.
 
@@ -138,15 +141,15 @@ run far longer than `LOCK_TTL_MS` as long as it keeps renewing the lease, so bou
 legitimately take, so `callCeilingMs` replaces `lockTtlMs` as the basis for both
 `drainMs` and `forceExitMs`.
 
-Comparison with PM2: `atc-notify/ecosystem.config.cjs` sets `kill_timeout: 80000` (80 s).
-`80_000 = SMTP_WORST_CASE_MS (50_000) + AUDIT_DRAIN_MS (5_000) + 10_000 (force-exit margin) = 65_000`,
-plus `15_000` headroom — comfortably above the force-exit timer. The SMTP timeouts are hardcoded;
-the one environment setting in the sum, `AUDIT_DRAIN_MS`, must stay below 15 000 ms unless
-`kill_timeout` is raised with it.
+Comparison with PM2: `atc-notify/ecosystem.config.cjs` sets `kill_timeout: 120000` (120 s).
+`120_000 = WORST_CASE_MS (80_000) + WEBHOOK_OUT_TIMEOUT_MS (10_000) + AUDIT_DRAIN_MS (5_000) + 10_000 (force-exit margin) = 105_000`,
+plus `15_000` headroom — comfortably above the force-exit timer. The SMTP and attachment timeouts are
+hardcoded; the two environment settings in the sum, `WEBHOOK_OUT_TIMEOUT_MS` and `AUDIT_DRAIN_MS`, may
+together grow by at most 15 000 ms over their defaults unless `kill_timeout` is raised with them.
 
 The five numbers that matter for notify's shutdown, in the same relationship as `atc-scheduler` and
 `atc-webhook-out`: worker drain timeout (`drainMs = callCeilingMs + 5_000`); the external call's own
-timeout ceiling (`callCeilingMs`, the SMTP worst case, `50_000` ms); the
+timeout ceiling (`callCeilingMs`, attachments + SMTP worst case, `80_000` ms, plus the outbox push timeout when delivery events are on); the
 heartbeat interval (`HEARTBEAT_MS`) that renews a lease during an in-flight call; the lease TTL
 (`LOCK_TTL_MS`), now fully decoupled from call duration by the heartbeat; and PM2's `kill_timeout`
 (80 s), which sits above the app's own force-exit timer so PM2 never SIGKILLs before the app has a

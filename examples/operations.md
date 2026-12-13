@@ -16,15 +16,19 @@ curl -s $NOTIFY/metrics -H "Authorization: Bearer $KEY"
 ```
 
 ```
+notify_messages{status="scheduled"} 12
 notify_messages{status="queued"} 3
 notify_messages{status="processing"} 1
 notify_messages{status="sent"} 1204
 notify_messages{status="failed"} 2
+notify_messages{status="cancelled"} 4
 notify_oldest_queued_age_seconds 0.412
+notify_outbox{state="pending"} 0
+notify_outbox{state="dead"} 0
 notify_process_uptime_seconds 86400
 ```
 
-Alert on `notify_oldest_queued_age_seconds` above a few minutes and on `failed` growing.
+Alert on `notify_oldest_queued_age_seconds` above a few minutes, on `failed` growing, and on `notify_outbox{state="pending"}` not draining (atc-webhook-out unreachable). `scheduled` messages are not counted in the oldest-queued age: they are waiting on purpose.
 
 ## Environment
 

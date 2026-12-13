@@ -6,8 +6,10 @@ import { HeartbeatStore } from '../src/heartbeat-store.js';
 import { Backoff, Queue } from '../src/queue.js';
 import { SendQuota } from '../src/send-quota.js';
 import { SuppressionStore } from '../src/suppressions.js';
+import { Outbox } from '../src/outbox.js';
 import { UnsubscribeLinks } from '../src/unsubscribe.js';
 import { TemplateRegistry } from '../src/templates/registry.js';
+import { TemplateStore } from '../src/templates/template-store.js';
 
 export const API_KEY = 'k'.repeat(40);
 export const OTHER_KEY = 'o'.repeat(40);
@@ -68,15 +70,17 @@ export const templates = TemplateRegistry.withDefaults();
 /**
  * Email channel with a recording transport.
  * @param {Config} config
- * @param {{ fail?: unknown, unsubscribe?: UnsubscribeLinks|null }} [opts]  Throw `fail` from sendMail instead of recording.
+ * @param {{ fail?: unknown, unsubscribe?: UnsubscribeLinks|null, media?: import('../src/net/media-client.js').MediaClient|null, registry?: TemplateRegistry }} [opts]  Throw `fail` from sendMail instead of recording.
  */
-export function testEmailChannel(config, { fail, unsubscribe = null } = {}) {
+export function testEmailChannel(config, { fail, unsubscribe = null, media = null, registry = templates } = {}) {
   /** @type {import('nodemailer').SendMailOptions[]} */
   const sent = [];
   const channel = new EmailChannel({
-    templates,
+    templates: registry,
     from: config.smtpFrom,
     unsubscribe,
+    media,
+    attachmentLimits: { maxBytes: config.maxAttachmentBytes, mimeTypes: config.attachmentMimeTypes },
     transport: {
       async sendMail(msg) {
         if (fail) throw fail;
@@ -103,12 +107,14 @@ export const emailBody = {
   data: { appName: 'Shop', subject: 'Hi', title: 'Hello', paragraphs: ['Line one'] },
 };
 
-/** Suppressions, quotas and unsubscribe links over the queue's own database. @param {Config} config @param {Queue} queue */
+/** Suppressions, quotas, unsubscribe links, operator templates and the outbox over the queue's own database. @param {Config} config @param {Queue} queue */
 export function testPolicy(config, queue) {
   return {
     suppressions: new SuppressionStore(queue.db, { softBounceLimit: config.softBounceLimit }),
     quota: new SendQuota(queue.db, { dailyDefault: config.dailySendLimit, perKey: config.keyDailyLimits, recipientHourly: config.recipientHourlyLimit }),
     unsubscribe: config.unsubscribe ? new UnsubscribeLinks(config.unsubscribe) : null,
+    templateStore: new TemplateStore(queue.db),
+    outbox: new Outbox(queue.db),
   };
 }
 

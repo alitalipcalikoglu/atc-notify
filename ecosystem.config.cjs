@@ -5,14 +5,16 @@
 const path = require('node:path');
 
 // kill_timeout must safely exceed the internal force-exit timer, which (Stage 6.1 fix) is
-// `SMTP_WORST_CASE_MS + AUDIT_DRAIN_MS + 10_000` = 50_000 + 5_000 + 10_000 = 65_000 with the default
-// AUDIT_DRAIN_MS (raise kill_timeout when you raise it) — the worst-case CALL duration, not
+// `EmailChannel.WORST_CASE_MS + WEBHOOK_OUT_TIMEOUT_MS + AUDIT_DRAIN_MS + 10_000` =
+// 80_000 (30_000 attachment fetch + 50_000 SMTP) + 10_000 (when delivery events are on) + 5_000 +
+// 10_000 = 105_000 with the defaults (raise kill_timeout when you raise either setting) — the
+// worst-case CALL duration, not
 // LOCK_TTL_MS (the lease TTL; the heartbeat decouples how long a call may run from how long its
 // lease lasts without one, so sizing shutdown timers off the lease TTL was itself a bug fixed in
-// Stage 6.1 — see application.js). The SMTP timeouts are hardcoded in EmailChannel, so no .env
-// value can raise this ceiling.
-// 80_000 = 65_000 + 15_000 (close headroom on top of the force-exit timer itself).
-const KILL_TIMEOUT_MS = 80_000;
+// Stage 6.1 — see application.js). The SMTP and attachment timeouts are hardcoded in EmailChannel;
+// WEBHOOK_OUT_TIMEOUT_MS (max 30_000) and AUDIT_DRAIN_MS are the two .env values in the sum.
+// 120_000 = 105_000 + 15_000 (close headroom on top of the force-exit timer itself).
+const KILL_TIMEOUT_MS = 120_000;
 
 module.exports = {
   apps: [
@@ -31,8 +33,8 @@ module.exports = {
       listen_timeout: 10000,
       kill_timeout: KILL_TIMEOUT_MS, // SIGTERM → stop claiming → stop HTTP intake → drain in-flight
                                      // (up to the worst-case call duration) → close channels →
-                                     // flush audit → close DB → exit (internal force-exit at
-                                     // SMTP_WORST_CASE_MS + 10s = 60s)
+                                     // finish the outbox push in flight → flush audit → close DB →
+                                     // exit (internal force-exit at 105 s with the defaults)
       merge_logs: true,
       env: { NODE_ENV: 'production' },
     },

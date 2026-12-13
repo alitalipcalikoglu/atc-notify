@@ -17,6 +17,11 @@ One event per completed write request, `outcome: "success"` for 2xx, `outcome: "
 |---|---|
 | `atc-notify.message.create` | `POST /v1/messages` |
 | `atc-notify.message.retry` | `POST /v1/messages/:id/retry` |
+| `atc-notify.message.retry_many` | `POST /v1/messages/retry` (meta: `retried`, `stoppedByQuota`) |
+| `atc-notify.message.cancel` | `DELETE /v1/messages/:id` |
+| `atc-notify.template.create` | `POST /v1/templates` (meta: `version`) |
+| `atc-notify.template.update` | `PATCH /v1/templates/:name` (meta: `version`) |
+| `atc-notify.template.delete` | `DELETE /v1/templates/:name` |
 | `atc-notify.suppression.create` | `POST /v1/suppressions` |
 | `atc-notify.suppression.delete` | `DELETE /v1/suppressions/:email` |
 | `atc-notify.suppression.report` | `POST /v1/suppressions/events` |
