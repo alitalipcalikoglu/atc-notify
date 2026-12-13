@@ -67,7 +67,7 @@ test('bounce reports: hard bounces and complaints suppress at once, soft ones af
   res = await s.app.inject({ method: 'POST', url: '/v1/hooks/bounces', payload: body, headers: { 'content-type': 'application/json', 'x-notify-signature': sign(body) } });
   assert.deepEqual([res.statusCode, res.json().suppressed], [200, 1]);
   assert.equal(s.policy.suppressions.get('soft@example.com')?.reason, 'soft_bounce');
-  const bad = await s.app.inject({ method: 'POST', url: '/v1/hooks/bounces', payload: body, headers: { 'content-type': 'application/json', 'x-notify-signature': sign(body).replace(/.$/, '0') } });
+  const bad = await s.app.inject({ method: 'POST', url: '/v1/hooks/bounces', payload: body, headers: { 'content-type': 'application/json', 'x-notify-signature': sign(body).replace(/.$/, (c) => (c === '0' ? '1' : '0')) } }); // one in sixteen signatures already ends in 0
   assert.equal(bad.statusCode, 401);
   const old = await s.app.inject({ method: 'POST', url: '/v1/hooks/bounces', payload: body, headers: { 'content-type': 'application/json', 'x-notify-signature': sign(body, Math.floor(Date.now() / 1000) - 600) } });
   assert.equal(old.statusCode, 401, 'replays older than five minutes are refused');
