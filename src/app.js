@@ -7,7 +7,7 @@ import { Idempotency } from '@atc-web/atc-service-core/idempotency';
 import { Ids } from '@atc-web/atc-service-core/ids';
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ApiKeyAuth } from './auth.js';
-import { IdempotencyConflictError, InvalidCursorError, Queue as MessageQueue } from './queue.js';
+import { IdempotencyConflictError, Queue as MessageQueue } from './queue.js';
 import { AuditMetrics } from './audit-metrics.js';
 import { Outbox } from './outbox.js';
 import { DbTemplate } from './templates/db-template.js';
@@ -112,7 +112,7 @@ class Schemas {
       from: Schemas.dateTime,
       to_date: Schemas.dateTime,
       limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' },
-      cursor: { type: 'string', maxLength: 128 },
+      cursor: { type: 'string', maxLength: 512 },
     },
   };
 
@@ -284,9 +284,6 @@ export class NotifyApi {
           details: err.validation.map((v) => ({ path: v.instancePath, message: v.message, params: v.params })),
         },
       });
-    }
-    if (err instanceof InvalidCursorError) {
-      return reply.code(400).send({ error: { code: 'INVALID_CURSOR', message: err.message } });
     }
     if (err instanceof IdempotencyConflictError) {
       return reply.code(409).send({ error: { code: 'IDEMPOTENCY_MISMATCH', message: err.message } });

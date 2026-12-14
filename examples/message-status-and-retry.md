@@ -38,16 +38,16 @@ curl -s "$NOTIFY/v1/messages?from=2026-12-01T00:00:00Z&to_date=2026-12-02T00:00:
 
 ```json
 { "items": [ { "id": "…", "status": "failed", "lastError": "550 5.1.1 no such user", "...": "…" } ],
-  "nextCursor": "MTc1ODAwMDAwMDAwMDo…" }
+  "nextCursor": "eyJhdCI6MTc1ODAwMDAwMDAwMCwiaWQiOiJtc2df…" }
 ```
 
 Next page:
 
 ```bash
-curl -s "$NOTIFY/v1/messages?status=failed&limit=50&cursor=MTc1ODAwMDAwMDAwMDo…" -H "Authorization: Bearer $KEY"
+curl -s "$NOTIFY/v1/messages?status=failed&limit=50&cursor=eyJhdCI6MTc1ODAwMDAwMDAwMCwiaWQiOiJtc2df…" -H "Authorization: Bearer $KEY"
 ```
 
-`nextCursor` is `null` on the last page. A malformed cursor returns `400 INVALID_CURSOR`. `limit` is 1..100, default 20.
+`nextCursor` is `null` on the last page. The cursor is opaque: pass it back unchanged. Anything else (edited or truncated) returns `400 INVALID_CURSOR`. `limit` is 1..100, default 20.
 
 ## Retry a failed message
 

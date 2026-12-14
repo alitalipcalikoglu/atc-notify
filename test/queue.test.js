@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Backoff, IdempotencyConflictError, InvalidCursorError } from '../src/queue.js';
+import { CursorError } from '@atc-web/atc-service-core/pagination';
+import { Backoff, IdempotencyConflictError } from '../src/queue.js';
 
 /** @type {(attempt: number, base: number, cap: number, random: () => number) => number} */
 const backoffMs = (attempt, base, cap, random) => new Backoff(base, cap, random).delay(attempt);
@@ -181,7 +182,7 @@ test('list paginates newest first with an opaque cursor and filters by status', 
 
   assert.equal(q.list({ apiKeyId: 'a', limit: 10, status: 'sent' }).items.length, 1);
   assert.equal(q.list({ apiKeyId: 'a', limit: 10, status: 'queued' }).items.length, 4);
-  assert.throws(() => q.list({ apiKeyId: 'a', limit: 10, cursor: 'garbage' }), InvalidCursorError);
+  assert.throws(() => q.list({ apiKeyId: 'a', limit: 10, cursor: 'garbage' }), CursorError);
 
   const s = q.stats(6000);
   assert.equal(s.queued, 5);

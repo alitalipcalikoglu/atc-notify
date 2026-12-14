@@ -279,7 +279,7 @@ paths:
           description: Opaque pagination cursor from a previous response's `nextCursor`.
           schema:
             type: string
-            maxLength: 128
+            maxLength: 512
       responses:
         '200':
           description: A page of messages.
@@ -294,8 +294,8 @@ paths:
         '400':
           description: >-
             `VALIDATION_FAILED` (malformed `status`/`limit`/`cursor` value per the query schema) or
-            `INVALID_CURSOR` (a `cursor` that passed schema validation but does not decode to a real
-            pagination position).
+            `INVALID_CURSOR` (a `cursor` that passed schema validation but is not one this service
+            issued as `nextCursor`).
           content:
             application/json:
               schema:
@@ -488,8 +488,9 @@ paths:
                 required: [items, nextCursor, counts]
                 properties:
                   items: { type: array, items: { $ref: '#/components/schemas/Suppression' } }
-                  nextCursor: { type: [string, 'null'] }
+                  nextCursor: { type: [string, 'null'], description: Opaque cursor for the next page, or `null` on the last page. }
                   counts: { type: object, additionalProperties: { type: integer } }
+        '400': { description: '`VALIDATION_FAILED` (malformed query) or `INVALID_CURSOR` (a `cursor` this service did not issue).', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: '`FORBIDDEN` — not an admin key.', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
         '429': { $ref: '#/components/responses/RateLimited' }

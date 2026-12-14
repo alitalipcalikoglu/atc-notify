@@ -142,3 +142,21 @@ test('bounce hook: a provider retrying one event (same id) counts once; an idemp
   const changed = await s.app.inject({ method: 'POST', url: '/v1/messages', headers, payload: { ...payload, to: ['keep@example.com'] } });
   assert.equal(changed.json().error.code, 'IDEMPOTENCY_MISMATCH', 'a different body is still a conflict');
 });
+
+test('suppression list pages with the core opaque cursor; garbage, wrong-shape and old-format cursors are 400 INVALID_CURSOR', async (t) => {
+  const s = await setup();
+  t.after(() => s.app.close());
+  for (const e of ['a@example.com', 'b@example.com', 'c@example.com']) s.policy.suppressions.add({ email: e, reason: 'manual', source: 'test' });
+  const first = await s.call('GET', '/v1/suppressions?limit=2', undefined, ADMIN_KEY);
+  assert.equal(first.json().items.length, 2);
+  const next = await s.call('GET', `/v1/suppressions?limit=2&cursor=${encodeURIComponent(first.json().nextCursor)}`, undefined, ADMIN_KEY);
+  assert.equal(next.json().items.length, 1);
+  assert.equal(next.json().nextCursor, null);
+  const seen = [...first.json().items, ...next.json().items].map((/** @type {{ email: string }} */ i) => i.email).sort();
+  assert.deepEqual(seen, ['a@example.com', 'b@example.com', 'c@example.com']);
+  const oldFormat = Buffer.from(`${Date.now()}:a@example.com`).toString('base64url');
+  for (const bad of ['garbage', 'not!base64', Buffer.from('{"at":1}').toString('base64url'), Buffer.from('[1,2]').toString('base64url'), oldFormat]) {
+    const res = await s.call('GET', `/v1/suppressions?cursor=${encodeURIComponent(bad)}`, undefined, ADMIN_KEY);
+    assert.deepEqual([res.statusCode, res.json().error.code], [400, 'INVALID_CURSOR'], bad);
+  }
+});

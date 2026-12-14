@@ -1,3 +1,5 @@
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
+
 /** @typedef {import('./db.js').Database} Database */
 /** @typedef {'hard_bounce'|'complaint'|'soft_bounce'|'unsubscribe'|'manual'} SuppressionReason */
 
@@ -127,16 +129,22 @@ export class SuppressionStore {
     /** @type {(string|number)[]} */ const params = [];
     if (q) { where.push("email LIKE ? ESCAPE '\\'"); params.push(`%${SuppressionStore.norm(q).replace(/[\\%_]/g, '\\$&')}%`); }
     if (cursor) {
-      const m = /^(\d{1,16}):(.+)$/.exec(Buffer.from(cursor, 'base64url').toString());
-      if (!m) throw Object.assign(new Error('invalid cursor'), { statusCode: 400, code: 'INVALID_CURSOR' });
+      const c = Cursor.decode(cursor, SuppressionStore.#isCursor);
       where.push('(created_at < ? OR (created_at = ? AND email < ?))');
-      params.push(Number(m[1]), Number(m[1]), m[2]);
+      params.push(c.at, c.at, c.email);
     }
     params.push(limit + 1);
     const rows = /** @type {SuppressionRow[]} */ (this.db.prepare(`SELECT email, reason, source, note, created_at FROM suppressions ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, email DESC LIMIT ?`).all(...params));
-    const items = rows.slice(0, limit);
-    const last = items.at(-1);
-    return { items, nextCursor: rows.length > limit && last ? Buffer.from(`${last.created_at}:${last.email}`).toString('base64url') : null };
+    return Page.of(rows, limit, (last) => ({ at: last.created_at, email: last.email }));
+  }
+
+  /**
+   * Keyset position behind the suppression list's opaque cursor.
+   * @param {Record<string, unknown>} p
+   * @returns {p is { at: number, email: string }}
+   */
+  static #isCursor(p) {
+    return Number.isSafeInteger(p.at) && typeof p.email === 'string' && p.email.length > 0 && p.email.length <= 254;
   }
 
   /** @returns {Record<string, number>} */

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Ids } from '@atc-web/atc-service-core/ids';
+import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 
 /** @typedef {import('./db.js').Database} Database */
 /** @typedef {import('./types.js').MessageRow} MessageRow */
@@ -29,13 +30,6 @@ export class Backoff {
   }
 }
 
-export class InvalidCursorError extends Error {
-  constructor() {
-    super('invalid cursor');
-    this.name = 'InvalidCursorError';
-  }
-}
-
 /**
  * A replay of an idempotency key whose payload or channel does not match the original message.
  * The key is meant to identify one logical send, not to be reused for something else.
@@ -48,21 +42,16 @@ export class IdempotencyConflictError extends Error {
   }
 }
 
-/** Opaque pagination cursor over (created_at, id). */
-class Cursor {
-  /** @param {MessageRow} row */
-  static encode(row) {
-    return Buffer.from(`${row.created_at}:${row.id}`).toString('base64url');
-  }
+/** Keyset position behind the message list's opaque cursor: `{ at: created_at, id }`. */
+class MessageCursor {
+  static #ID = new RegExp(Ids.pattern('msg'));
 
   /**
-   * @param {string} cursor
-   * @returns {{ createdAt: number, id: string }}
+   * @param {Record<string, unknown>} p
+   * @returns {p is { at: number, id: string }}
    */
-  static decode(cursor) {
-    const m = new RegExp(`^(\\d{1,16}):(${Ids.pattern("msg").slice(1, -1)})$`).exec(Buffer.from(cursor, 'base64url').toString());
-    if (!m) throw new InvalidCursorError();
-    return { createdAt: Number(m[1]), id: m[2] };
+  static check(p) {
+    return Number.isSafeInteger(p.at) && typeof p.id === 'string' && MessageCursor.#ID.test(p.id);
   }
 }
 
@@ -362,18 +351,15 @@ export class Queue {
     if (q.from !== undefined) { where.push('created_at >= ?'); params.push(q.from); }
     if (q.to !== undefined) { where.push('created_at < ?'); params.push(q.to); }
     if (q.cursor) {
-      const c = Cursor.decode(q.cursor);
+      const c = Cursor.decode(q.cursor, MessageCursor.check);
       where.push('(created_at < ? OR (created_at = ? AND id < ?))');
-      params.push(c.createdAt, c.createdAt, c.id);
+      params.push(c.at, c.at, c.id);
     }
     params.push(q.limit + 1);
     const rows = /** @type {MessageRow[]} */ (this.db.prepare(
       `SELECT ${Queue.COLUMNS} FROM messages ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`,
     ).all(...params));
-    const hasMore = rows.length > q.limit;
-    const items = hasMore ? rows.slice(0, q.limit) : rows;
-    const last = items.at(-1);
-    return { items, nextCursor: hasMore && last ? Cursor.encode(last) : null };
+    return Page.of(rows, q.limit, (last) => ({ at: last.created_at, id: last.id }));
   }
 
   /**

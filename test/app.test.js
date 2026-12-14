@@ -123,7 +123,12 @@ test('POST /v1/messages queues, exposes status, honours idempotency and key scop
   assert.equal(list.statusCode, 200);
   assert.equal(list.json().items.length, 1);
   assert.equal((await app.inject({ url: '/v1/messages?limit=0', headers: auth })).statusCode, 400);
-  assert.equal((await app.inject({ url: '/v1/messages?cursor=zzz', headers: auth })).json().error.code, 'INVALID_CURSOR');
+  // Regression: the message cursor is the core opaque cursor; garbage, wrong-shape and the old `<ms>:<id>` form are 400.
+  const oldFormat = Buffer.from(`${Date.now()}:msg_mgx1k2ab0123456789abcdef`).toString('base64url');
+  for (const bad of ['zzz', 'a.b', Buffer.from('{"at":1,"id":"nope"}').toString('base64url'), Buffer.from('"x"').toString('base64url'), oldFormat]) {
+    const res = await app.inject({ url: `/v1/messages?cursor=${encodeURIComponent(bad)}`, headers: auth });
+    assert.deepEqual([res.statusCode, res.json().error.code], [400, 'INVALID_CURSOR'], bad);
+  }
 
   const retry = await app.inject({ method: 'POST', url: `/v1/messages/${msg.id}/retry`, headers: auth });
   assert.equal(retry.statusCode, 409, 'queued messages cannot be retried');
