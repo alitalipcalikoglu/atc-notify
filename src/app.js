@@ -1,14 +1,13 @@
 import { readFileSync } from 'node:fs';
 import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
-import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { AuditClient, AuditMetrics } from '@atc-web/atc-service-core/audit';
 import { registerInfo, registerOpenApi, registerProbes, registerRequestContext, requestOptions } from '@atc-web/atc-service-core/fastify';
 import { Idempotency } from '@atc-web/atc-service-core/idempotency';
 import { Ids } from '@atc-web/atc-service-core/ids';
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ApiKeyAuth } from './auth.js';
 import { IdempotencyConflictError, Queue as MessageQueue } from './queue.js';
-import { AuditMetrics } from './audit-metrics.js';
 import { Outbox } from './outbox.js';
 import { DbTemplate } from './templates/db-template.js';
 import { TemplateExistsError } from './templates/template-store.js';
@@ -168,6 +167,12 @@ class Schemas {
   static addSuppression = { type: 'object', additionalProperties: false, required: ['email'], properties: { email: Schemas.email, reason: Schemas.suppressionReason, note: { type: 'string', maxLength: 500 } } };
   static bounceEvents = { type: 'object', additionalProperties: false, required: ['events'], properties: { events: { type: 'array', minItems: 1, maxItems: 500, items: { type: 'object', additionalProperties: false, required: ['type', 'email'], properties: { type: { type: 'string', enum: ['bounce', 'complaint'] }, email: Schemas.email, permanent: { type: 'boolean' }, detail: { type: 'string', maxLength: 1000 }, id: { type: 'string', minLength: 1, maxLength: 128 } } } } } };
   static suppressionList = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|1[0-9][0-9]|200)$' }, cursor: { type: 'string', maxLength: 512 }, q: { type: 'string', maxLength: 254 } } };
+  static deadQuery = { type: 'object', additionalProperties: false, properties: { limit: { type: 'string', pattern: '^([1-9]|[1-9][0-9]|100)$' }, cursor: { type: 'string', maxLength: 512 } } };
+  /** Either the dead events to retry or `all: true`, never both. */
+  static requeue = {
+    type: 'object', additionalProperties: false, minProperties: 1, maxProperties: 1,
+    properties: { seqs: { type: 'array', minItems: 1, maxItems: 500, uniqueItems: true, items: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }, all: { const: true } },
+  };
   static emailParams = { type: 'object', properties: { email: Schemas.email }, required: ['email'] };
 
   static error = {
@@ -207,7 +212,7 @@ export class NotifyApi {
    * @param {import('./send-quota.js').SendQuota} deps.quota
    * @param {import('./unsubscribe.js').UnsubscribeLinks|null} [deps.unsubscribe]
    * @param {import('./templates/template-store.js').TemplateStore} [deps.templateStore]  Operator templates; without it the template routes are read-only.
-   * @param {Outbox} [deps.outbox]  Receives `message.cancelled` and `message.bounced`.
+   * @param {Outbox} [deps.outbox]  Receives `message.cancelled` and `message.bounced`; its dead events are listed and requeued here.
    */
   constructor({ config, audit, queue, presence, templates, templateStore, channels, suppressions, quota, unsubscribe = null, outbox, version, logger }) {
     this.suppressions = suppressions;
@@ -367,6 +372,21 @@ export class NotifyApi {
       return reply.code(204).send();
     });
     api.post('/suppressions/events', { ...admin, config: { idempotent: true, audit: AuditClient.route('atc-notify.suppression.report', () => ({ type: 'suppression', id: 'events' }), (_r, b) => ({ suppressed: b?.suppressed })) }, schema: { body: Schemas.bounceEvents } }, async (request) => this.#report(/** @type {any} */ (request.body).events, `key:${request.apiKeyId}`));
+
+    // ---- delivery events that used up their attempts (admin keys: they name every sender's recipients)
+    const { outbox } = this;
+    if (!outbox) return;
+    api.get('/outbox/dead', { ...admin, schema: { querystring: Schemas.deadQuery } }, async (request) => {
+      const q = /** @type {{ limit?: string, cursor?: string }} */ (request.query);
+      const r = outbox.listDead({ limit: q.limit ? Number(q.limit) : 50, cursor: q.cursor });
+      return { items: r.items.map(NotifyApi.#deadEventView), nextCursor: r.nextCursor };
+    });
+    api.post('/outbox/dead/requeue', { ...admin, config: { idempotent: true, audit: AuditClient.route('atc-notify.outbox.requeue', () => null, (r, b) => ({ seqs: /** @type {any} */ (r.body)?.seqs, all: /** @type {any} */ (r.body)?.all === true, requeued: b?.requeued })) }, schema: { body: Schemas.requeue } }, async (request) => ({ requeued: outbox.requeueDead(/** @type {any} */ (request.body)) }));
+  }
+
+  /** @param {import('./types.js').OutboxRow} e */
+  static #deadEventView(e) {
+    return { seq: e.seq, type: e.type, data: JSON.parse(e.data), attempts: e.attempts, lastError: e.last_error, createdAt: new Date(e.created_at).toISOString(), deadAt: new Date(/** @type {number} */ (e.dead_at)).toISOString() };
   }
 
   /**

@@ -24,6 +24,7 @@ One event per completed write request, `outcome: "success"` for 2xx, `outcome: "
 | `atc-notify.template.delete` | `DELETE /v1/templates/:name` |
 | `atc-notify.suppression.create` | `POST /v1/suppressions` |
 | `atc-notify.suppression.delete` | `DELETE /v1/suppressions/:email` |
+| `atc-notify.outbox.requeue` | `POST /v1/outbox/dead/requeue` |
 | `atc-notify.suppression.report` | `POST /v1/suppressions/events` |
 | `atc-notify.suppression.unsubscribe` | `POST /v1/unsubscribe/:token` (no key; actor is the caller address) |
 

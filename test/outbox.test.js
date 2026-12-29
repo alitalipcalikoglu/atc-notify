@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { NotifyApi } from '../src/app.js';
+import { Application } from '../src/application.js';
+import { Database } from '../src/db.js';
 import { Outbox } from '../src/outbox.js';
 import { WebhookPublisher } from '../src/net/webhook-publisher.js';
+import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { Database as CoreDatabase } from '@atc-web/atc-service-core/db';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { API_KEY, emailBody, silentLog, templates, testConfig, testEmailChannel, testPolicy, testPresence, testQueue } from './helpers.js';
 
 test('outbox: events are delivered in order with a stable idempotency key; a failure stops the pass, backs off and gives up after MAX_ATTEMPTS', async () => {
@@ -42,7 +49,7 @@ test('outbox: events are delivered in order with a stable idempotency key; a fai
   for (let i = 1; i < Outbox.MAX_ATTEMPTS; i++) outbox.markFailed({ ...c, attempts: i }, 'still busy', 5000);
   assert.deepEqual(outbox.stats(), { pending: 0, dead: 1 });
   assert.equal(await outbox.publishDue(publisher, silentLog, Date.now() + 10_000_000), 0, 'a dead event is never retried');
-  assert.equal(outbox.prune(Date.now() + 10_000_000), 3);
+  assert.equal(outbox.prune(Date.now() + 10_000_000), 4, 'three delivered, one dead');
 });
 
 test('outbox: a bounce report writes message.bounced; the metrics expose the pending and dead counters; both-or-neither config', async () => {
@@ -79,4 +86,87 @@ test('outbox: a bounce report writes message.bounced; the metrics expose the pen
   assert.throws(() => testConfig({ WEBHOOK_OUT_URL: 'https://hooks.local' }), /WEBHOOK_OUT_URL and WEBHOOK_OUT_API_KEY must be set together/);
   assert.throws(() => testConfig({ WEBHOOK_OUT_URL: 'https://hooks.local', WEBHOOK_OUT_API_KEY: 'w'.repeat(40), WEBHOOK_OUT_TIMEOUT_MS: '100' }), /WEBHOOK_OUT_TIMEOUT_MS/);
   assert.equal(testConfig().webhookOut, null);
+});
+
+const OPS = 'o'.repeat(40);
+const DAY = 86_400_000;
+
+/** Fail an event until it is dead. @param {Outbox} outbox @param {number} now */
+const kill = (outbox, now) => { for (const e of outbox.due(now)) for (let i = 0; i < Outbox.MAX_ATTEMPTS; i++) outbox.markFailed({ ...e, attempts: i }, 'atc-webhook-out responded 503', now); };
+
+test('outbox: dead events are listed and requeued over the API with an admin key, and the requeue is audited', async (t) => {
+  const audit = new AuditClient({ target: { url: 'http://audit.test', apiKey: 'a'.repeat(40) }, logger: silentLog, fetch: async () => new Response('{}', { status: 200 }) });
+  const config = testConfig({ NOTIFY_API_KEYS: `ops:${OPS}:admin,shop:${API_KEY}`, WEBHOOK_OUT_URL: 'https://hooks.local', WEBHOOK_OUT_API_KEY: 'w'.repeat(40) });
+  const queue = testQueue(config);
+  const policy = testPolicy(config, queue);
+  const app = await new NotifyApi({ config, audit, queue, ...policy, presence: testPresence(), templates, channels: [testEmailChannel(config).channel], version: '1.0.0', logger: silentLog }).build();
+  t.after(() => app.close());
+  const now = Date.now();
+  for (const id of ['a', 'b', 'c']) policy.outbox.add('message.sent', { id }, now - 1000);
+  kill(policy.outbox, now);
+  assert.deepEqual(policy.outbox.stats(), { pending: 0, dead: 3 });
+  const get = (/** @type {string} */ q = '', key = OPS) => app.inject({ url: `/v1/outbox/dead${q}`, headers: { authorization: `Bearer ${key}` } });
+  const requeue = (/** @type {any} */ payload, key = OPS) => app.inject({ method: 'POST', url: '/v1/outbox/dead/requeue', headers: { authorization: `Bearer ${key}` }, payload });
+
+  const page = (await get('?limit=2')).json();
+  assert.deepEqual(page.items.map((/** @type {any} */ e) => e.data.id), ['c', 'b'], 'newest first');
+  assert.deepEqual([page.items[0].attempts, page.items[0].lastError, page.items[0].deadAt], [20, 'atc-webhook-out responded 503', new Date(now).toISOString()]);
+  const rest = (await get(`?limit=2&cursor=${page.nextCursor}`)).json();
+  assert.deepEqual([rest.items.map((/** @type {any} */ e) => e.data.id), rest.nextCursor], [['a'], null]);
+  assert.deepEqual([(await get('?cursor=nonsense')).statusCode, (await get('?limit=0')).statusCode], [400, 400]);
+  assert.deepEqual([(await get('', API_KEY)).statusCode, (await requeue({ all: true }, API_KEY)).statusCode], [403, 403], 'events name every sender’s recipients: admin only');
+  for (const bad of [{}, { all: false }, { all: true, seqs: [1] }, { seqs: [] }, { seqs: ['1'] }]) assert.equal((await requeue(bad)).statusCode, 400, JSON.stringify(bad));
+
+  const [{ seq }] = rest.items;
+  assert.deepEqual((await requeue({ seqs: [seq, 999_999] })).json(), { requeued: 1 }, 'a seq that is not dead is skipped');
+  /** @type {string[]} */ const keys = [];
+  const publisher = new WebhookPublisher({ url: 'https://hooks.local', apiKey: 'w'.repeat(40), timeoutMs: 1000 }, async (_u, init) => { keys.push(/** @type {any} */ (init?.headers)['idempotency-key']); return new Response(null, { status: 202 }); });
+  assert.equal(await policy.outbox.publishDue(publisher, silentLog), 1);
+  assert.deepEqual([keys, policy.outbox.stats()], [[`atc-notify:${seq}`], { pending: 0, dead: 2 }], 'the key towards atc-webhook-out is the same');
+  assert.deepEqual([(await requeue({ all: true })).json(), (await requeue({ all: true })).json()], [{ requeued: 2 }, { requeued: 0 }]);
+  const [event] = policy.outbox.due(Date.now() + 1);
+  assert.deepEqual([event.attempts, event.dead_at], [0, null], 'a full new set of attempts');
+  const done = audit.buffer.filter((e) => e.action === 'atc-notify.outbox.requeue' && e.outcome !== 'denied');
+  assert.deepEqual(done.map((e) => /** @type {any} */ (e.meta).requeued), [1, 2, 0]);
+});
+
+test('outbox: dead events are pruned after the retention time like delivered ones; pending ones stay', () => {
+  const outbox = new Outbox(testQueue(testConfig()).db);
+  outbox.add('message.sent', { id: 'dead' }, 1000);
+  kill(outbox, 2000);
+  outbox.add('message.sent', { id: 'pending' }, 1000);
+  assert.equal(outbox.prune(2000), 0);
+  assert.equal(outbox.prune(2001), 1);
+  assert.deepEqual(outbox.stats(), { pending: 1, dead: 0 });
+});
+
+test('outbox: without WEBHOOK_OUT_URL nothing is written, and events left from before it was switched off are pruned', () => {
+  const app = new Application(testConfig());
+  app.outbox.add('message.sent', { id: 'x' });
+  assert.deepEqual(app.outbox.stats(), { pending: 0, dead: 0 });
+  new Outbox(app.db).add('message.sent', { id: 'old' }, Date.now() - 40 * DAY);
+  assert.equal(app.outbox.prune(Date.now() - 30 * DAY), 1);
+  app.db.close();
+});
+
+/** The schema of v1.44 (migrations 1-6). */
+class V6Database extends CoreDatabase {
+  static MIGRATIONS = Database.MIGRATIONS.slice(0, 6);
+}
+
+test('migration 7: events that had used up their attempts become dead, the others stay pending', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'notify-mig7-'));
+  try {
+    const old = new V6Database(join(dir, 'n.db'));
+    const insert = old.prepare('INSERT INTO outbox (type, data, created_at, next_at, attempts, sent_at) VALUES (?, ?, 1, ?, ?, ?)');
+    insert.run('message.sent', '{}', 5000, 20, null);
+    insert.run('message.sent', '{}', 6000, 19, null);
+    insert.run('message.sent', '{}', 7000, 20, 6500);
+    old.close();
+    const db = new Database(join(dir, 'n.db'));
+    assert.equal(db.schemaVersion, 7);
+    const outbox = new Outbox(db);
+    assert.deepEqual([outbox.stats(), outbox.listDead({ limit: 10 }).items.map((e) => [e.seq, e.dead_at])], [{ pending: 1, dead: 1 }, [[1, 5000]]]);
+    db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

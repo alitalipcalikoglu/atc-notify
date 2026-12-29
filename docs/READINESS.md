@@ -54,9 +54,10 @@ have.
 Migration mechanism: `Database.MIGRATIONS` is an ordered, append-only array of SQL strings.
 `PRAGMA user_version` tracks how many have been applied. On every open, `#migrate()` runs each
 not-yet-applied migration inside `BEGIN`/`COMMIT` (with `ROLLBACK` on error) and advances
-`user_version`. There are 4 migrations: the initial schema; the Stage 6 lease ownership (`owner_token`) and
+`user_version`. There are 7 migrations: the initial schema; the Stage 6 lease ownership (`owner_token`) and
 `worker_heartbeat` table; the Stage 6.1 `call_started_at` column; the suppression list, bounce events
-and the request hash for idempotent hooks. Each has been applied against an existing database by the
+and the request hash for idempotent hooks; the platform `Idempotency-Key` table; scheduling, operator templates and
+the delivery event `outbox`; `outbox.dead_at` for events that used up their attempts (backfilled from the attempt count). Each has been applied against an existing database by the
 test suite.
 
 Fresh install: the DB file doesn't exist, `mkdirSync` creates the parent directory, migration 0
@@ -257,12 +258,13 @@ into another service's database.
   reflects real persisted state and survives a restart.
 - `notify_oldest_queued_age_seconds` — **durable**, derived from `MIN(next_attempt_at)` over
   queued rows in the database.
+- `notify_outbox{state="pending|dead"}` — **durable**, delivery events waiting for atc-webhook-out and those
+  given up on after 20 attempts. Dead ones are kept `RETENTION_DAYS`, listed by `GET /v1/outbox/dead` and retried by
+  `POST /v1/outbox/dead/requeue`.
+- `audit_forward_enabled`, `audit_forward_events_total{result}`, `audit_forward_pending`,
+  `audit_forward_refused_status` — **per-process**, audit forwarding.
 - `notify_process_uptime_seconds` — **per-process**, `process.uptime()`, resets to zero on every
   restart.
-
-`AuditClient.stats` (`recorded`/`sent`/`dropped`/`failed`) exists as an in-memory object on the
-audit client but is **not** exposed on `/metrics` today — it is only reachable in-process (and in
-tests), so it is neither durable nor currently surfaced as a metric at all.
 
 ## Logging
 Fastify's default structured request logging is active (`config.logLevel`, or an injected

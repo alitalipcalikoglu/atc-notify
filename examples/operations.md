@@ -28,7 +28,7 @@ notify_outbox{state="dead"} 0
 notify_process_uptime_seconds 86400
 ```
 
-Alert on `notify_oldest_queued_age_seconds` above a few minutes, on `failed` growing, and on `notify_outbox{state="pending"}` not draining (atc-webhook-out unreachable). `scheduled` messages are not counted in the oldest-queued age: they are waiting on purpose.
+Alert on `notify_oldest_queued_age_seconds` above a few minutes, on `failed` growing, and on `notify_outbox{state="pending"}` not draining (atc-webhook-out unreachable) and `notify_outbox{state="dead"}` above 0 ([requeue them](delivery-events.md#events-that-were-given-up-on)). `scheduled` messages are not counted in the oldest-queued age: they are waiting on purpose.
 
 ## Environment
 

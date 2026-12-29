@@ -26,7 +26,7 @@ test('migration 6 rebuilds messages with the wider status set, copies template a
     old.close();
 
     const db = new Database(path);
-    assert.equal(db.schemaVersion, 6);
+    assert.equal(db.schemaVersion, Database.MIGRATIONS.length);
     const rows = /** @type {any[]} */ (db.prepare('SELECT id, status, template, recipient, send_at, idempotency_key FROM messages ORDER BY created_at').all()).map((r) => ({ ...r }));
     assert.deepEqual(rows, [
       { id: 'msg_mgx1k2ab0123456789abcde0', status: 'sent', template: 'generic', recipient: 'ali@example.com', send_at: null, idempotency_key: null },

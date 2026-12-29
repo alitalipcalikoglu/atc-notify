@@ -34,11 +34,33 @@ Example as a subscriber of atc-webhook-out receives it:
 
 ## How delivery works
 
-Each event is written to an `outbox` table in the same SQLite transaction as the state change it reports, so a crash cannot lose or invent one. Every 2 seconds the publisher posts due events to `POST /v1/events` of atc-webhook-out, oldest first, with `Idempotency-Key: atc-notify:<seq>`, so a retried push never fans out twice. A failed push backs off (1 s doubling to 10 min) and is retried up to 20 times, after which the event is marked dead and stays for `RETENTION_DAYS`; events behind it are not held up, so order is kept except around a failing event. Delivered events are pruned with the message history.
+Each event is written to an `outbox` table in the same SQLite transaction as the state change it reports, so a crash cannot lose or invent one. Every 2 seconds the publisher posts due events to `POST /v1/events` of atc-webhook-out, oldest first, with `Idempotency-Key: atc-notify:<seq>`, so a retried push never fans out twice. A failed push backs off (1 s doubling to 10 min) and is retried up to 20 times, after which the event is marked dead; events behind it are not held up, so order is kept except around a failing event. Events are deleted `RETENTION_DAYS` after they were delivered or given up on. Without `WEBHOOK_OUT_URL` no event is written.
 
 `/metrics`: `notify_outbox{state="pending"}` (waiting, including backoffs) and `notify_outbox{state="dead"}` (given up). Alert on `pending` growing: atc-webhook-out is unreachable or rejecting the key.
 
+## Events that were given up on
+
+```bash
+curl -s "$NOTIFY/v1/outbox/dead?limit=50" -H "Authorization: Bearer $ADMIN_KEY"
+```
+
+```json
+{ "items": [ { "seq": 812, "type": "message.sent", "data": { "id": "msg_…", "status": "sent", "…": "…" }, "attempts": 20,
+  "lastError": "atc-webhook-out responded 503", "createdAt": "2026-12-13T10:00:01.200Z", "deadAt": "2026-12-13T11:47:12.000Z" } ], "nextCursor": null }
+```
+
+Fix the cause (`lastError`), then give them a new set of 20 attempts, by `seq` (at most 500) or all at once:
+
+```bash
+curl -s -X POST $NOTIFY/v1/outbox/dead/requeue -H "Authorization: Bearer $ADMIN_KEY" -H 'content-type: application/json' -d '{"seqs":[812]}'   # { "requeued": 1 }
+curl -s -X POST $NOTIFY/v1/outbox/dead/requeue -H "Authorization: Bearer $ADMIN_KEY" -H 'content-type: application/json' -d '{"all":true}'     # { "requeued": 7 }
+```
+
+Both need an `admin` key, because the events name every sender's recipients. A `seq` that is not dead is skipped; sending both fields, or neither, is `400 VALIDATION_FAILED`. The idempotency key towards atc-webhook-out stays `atc-notify:<seq>`, so an event it had stored after all is not fanned out twice. The call is audited as `atc-notify.outbox.requeue`.
+
 ## Pitfalls
+
+- A requeued event arrives after newer ones: a subscriber can see an old `message.failed` after the `message.sent` of a manual retry. Compare `updatedAt`, or read the message.
 
 - At-least-once: a push that times out after atc-webhook-out stored the event is repeated, and atc-webhook-out deduplicates it by the idempotency key. Subscribers downstream still see each event once per subscription delivery semantics of atc-webhook-out.
 - Shutdown waits for the push in flight (bounded by `WEBHOOK_OUT_TIMEOUT_MS`); this is part of PM2's `kill_timeout` derivation, see `docs/READINESS.md`.

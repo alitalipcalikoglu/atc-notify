@@ -564,6 +564,63 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: '`FORBIDDEN` — not an admin key.', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
 
+  /v1/outbox/dead:
+    get:
+      operationId: atc-notify.outbox.listDead
+      summary: Delivery events that used up their attempts (admin key)
+      description: Events for atc-webhook-out that failed 20 times; kept for `RETENTION_DAYS` after the last attempt.
+      tags: [operations]
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: string, pattern: '^([1-9]|[1-9][0-9]|100)$' } }
+        - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 512 } }
+      responses:
+        '200':
+          description: Newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/DeadEvent' } }
+                  nextCursor: { type: [string, 'null'], description: Opaque cursor for the next page, or `null` on the last page. }
+        '400': { description: '`VALIDATION_FAILED` (malformed query) or `INVALID_CURSOR` (a `cursor` this service did not issue).', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: '`FORBIDDEN` — not an admin key.', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /v1/outbox/dead/requeue:
+    post:
+      operationId: atc-notify.outbox.requeueDead
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      summary: Give dead delivery events a new set of attempts (admin key)
+      description: 'Send either `seqs` or `all: true`. The idempotency key towards atc-webhook-out stays the same, so an event it did get is not fanned out twice. A `seq` that is not dead is skipped.'
+      tags: [operations]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              maxProperties: 1
+              properties:
+                seqs: { type: array, minItems: 1, maxItems: 500, uniqueItems: true, items: { type: integer, minimum: 1 } }
+                all: { type: boolean, const: true }
+      responses:
+        '200':
+          description: How many dead events were queued again.
+          content:
+            application/json:
+              schema: { type: object, required: [requeued], properties: { requeued: { type: integer } } }
+        '400': { description: '`VALIDATION_FAILED`.', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: '`FORBIDDEN` — not an admin key.', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+        '409': { description: '`IDEMPOTENCY_MISMATCH` or `IDEMPOTENCY_IN_PROGRESS`.', content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
   /v1/hooks/bounces:
     post:
       operationId: atc-notify.hooks.bounces
@@ -1078,6 +1135,17 @@ components:
         note: { type: [string, 'null'] }
         createdAt: { type: string, format: date-time }
 
+    DeadEvent:
+      type: object
+      required: [seq, type, data, attempts, lastError, createdAt, deadAt]
+      properties:
+        seq: { type: integer }
+        type: { type: string, enum: [message.sent, message.failed, message.cancelled, message.bounced] }
+        data: { type: object }
+        attempts: { type: integer }
+        lastError: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+        deadAt: { type: string, format: date-time }
     BounceEvents:
       type: object
       additionalProperties: false

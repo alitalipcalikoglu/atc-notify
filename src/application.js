@@ -55,7 +55,7 @@ export class Application {
     this.suppressions = new SuppressionStore(this.db, { softBounceLimit: config.softBounceLimit });
     this.quota = new SendQuota(this.db, { dailyDefault: config.dailySendLimit, perKey: config.keyDailyLimits, recipientHourly: config.recipientHourlyLimit });
     this.unsubscribe = config.unsubscribe ? new UnsubscribeLinks(config.unsubscribe) : null;
-    this.outbox = new Outbox(this.db);
+    this.outbox = new Outbox(this.db, { enabled: config.webhookOut !== null });
     this.publisher = config.webhookOut ? new WebhookPublisher(config.webhookOut) : null;
     /** The outbox delivery pass in flight, awaited at shutdown. @type {Promise<unknown>} */
     this.publishing = Promise.resolve();

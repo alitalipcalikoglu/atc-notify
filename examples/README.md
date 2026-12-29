@@ -10,7 +10,7 @@ Scenario-driven walkthroughs of every feature. All requests need `Authorization:
 | [Schedule and cancel](scheduling.md) | `sendAt`, the `scheduled` state, `MAX_SCHEDULE_DAYS`, pulling a message before it goes out |
 | [Attachments](attachments.md) | Files from atc-media by id, size and type limits, `ATTACHMENT_UNAVAILABLE` |
 | [Templates and their schemas](templates.md) | Listing templates, validation errors, operator templates with versions and overrides, adding a code template |
-| [Delivery events](delivery-events.md) | `message.sent|failed|cancelled|bounced` to atc-webhook-out, the outbox, ordering and retries |
+| [Delivery events](delivery-events.md) | `message.sent|failed|cancelled|bounced` to atc-webhook-out, the outbox, ordering and retries, listing and requeueing dead events |
 | [Retries, failures and backoff](delivery-and-retries.md) | What counts as permanent vs. transient, backoff timing, crash recovery |
 | [Suppressions, bounces and unsubscribes](suppressions.md) | Suppression list, bounce/complaint reports, the signed hook, one-click unsubscribe links |
 | [Send quotas](quotas.md) | Per-key daily and per-recipient hourly limits, `429 QUOTA_EXCEEDED` |

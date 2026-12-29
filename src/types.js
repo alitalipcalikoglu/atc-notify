@@ -120,6 +120,7 @@
  * @property {number} attempts
  * @property {number|null} sent_at
  * @property {string|null} last_error
+ * @property {number|null} dead_at  When its last attempt failed; it is not retried until requeued.
  */
 
 /**

@@ -70,7 +70,7 @@ Required: `NOTIFY_API_KEYS`, `SMTP_URL`, `SMTP_FROM`.
 - `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is the shutdown budget for delivering the audit backlog. The force-exit budget is the delivery worst case (30 000 attachment fetch + 50 000 SMTP) + `WEBHOOK_OUT_TIMEOUT_MS` (when delivery events are on) + `AUDIT_DRAIN_MS` + 10 000 = 105 000 ms with the defaults; PM2's `kill_timeout` (120 000) must stay above it, see [docs/READINESS.md](docs/READINESS.md).
 - `MAX_SCHEDULE_DAYS` (default `30`): how far ahead a message's `sendAt` may lie.
 - `MEDIA_URL` + `MEDIA_API_KEY` (both or neither): atc-media, where `attachments[].mediaId` files are fetched from at send time with `MEDIA_TIMEOUT_MS` (default `10000`) per request; without them a message with attachments is refused (`400 ATTACHMENTS_UNAVAILABLE`). Give notify its own non-admin atc-media key and upload the files meant for mailing with that key: notify reads every attachment with this one key, so whatever the key can see, any `readwrite` or `admin` caller can mail out (`403 FORBIDDEN` for `read` and `write` keys). Never an `admin` key of atc-media. `MAX_ATTACHMENT_BYTES` (default 10 MiB) caps a message's attachments together; `ATTACHMENT_MIME_TYPES` (comma list) replaces the default allowed types (PDF, PNG, JPEG, GIF, WebP, text, CSV, ZIP, DOCX, XLSX).
-- `WEBHOOK_OUT_URL` + `WEBHOOK_OUT_API_KEY` (both or neither; a `publish` key of atc-webhook-out): delivery status events `message.sent|failed|cancelled|bounced` are written to an outbox with the state change and pushed to atc-webhook-out every 2 s by the process that runs the worker, `WEBHOOK_OUT_TIMEOUT_MS` (default `10000`) per push. See [examples/delivery-events.md](examples/delivery-events.md).
+- `WEBHOOK_OUT_URL` + `WEBHOOK_OUT_API_KEY` (both or neither; a `publish` key of atc-webhook-out): delivery status events `message.sent|failed|cancelled|bounced` are written to an outbox with the state change and pushed to atc-webhook-out every 2 s by the process that runs the worker, `WEBHOOK_OUT_TIMEOUT_MS` (default `10000`) per push. Without them no event is written. See [examples/delivery-events.md](examples/delivery-events.md).
 - https only for every outbound URL (`MEDIA_URL`, `WEBHOOK_OUT_URL`, `AUDIT_URL`, `PUBLIC_BASE_URL`); `ALLOW_INSECURE_URLS=true` allows http for a local install.
 
 ## API
@@ -94,6 +94,8 @@ Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Error
 | GET / POST | `/v1/suppressions` | Admin key. List (`q`, `limit`, `cursor`, totals per reason) or add `{ email, reason?, note? }`. |
 | GET / DELETE | `/v1/suppressions/:email` | Admin key. Look up; allow mail again. |
 | POST | `/v1/suppressions/events` | Admin key. Bounce and complaint reports `{ events: [{ type, email, permanent?, detail? }] }`. |
+| GET | `/v1/outbox/dead` | Admin key. Delivery events that used up their 20 attempts, newest first (`limit`, `cursor`). |
+| POST | `/v1/outbox/dead/requeue` | Admin key. `{ seqs }` or `{ all: true }`: give dead events a new set of attempts. |
 | POST | `/v1/hooks/bounces` | Same reports from a provider or relay, signed with `BOUNCE_WEBHOOK_SECRET` (`X-Notify-Signature`). No API key. Give each event the provider's `id`: a repeated id is ignored, so provider retries do not count twice. |
 | GET / POST | `/v1/unsubscribe/:token` | One-click unsubscribe link (RFC 8058). GET shows a form, POST suppresses. No API key. |
 | GET | `/metrics` | Prometheus text: messages by status, oldest queued age, suppressions by reason, uptime. |
@@ -129,7 +131,7 @@ Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Error
 - Failures retry with exponential backoff and jitter (`BACKOFF_BASE_MS` doubling up to `BACKOFF_CAP_MS`) until `MAX_ATTEMPTS`.
 - Permanent failures stop immediately: SMTP 5xx replies other than 552.
 - A message claimed longer than `LOCK_TTL_MS` without a heartbeat (crash, or an event-loop stall long enough to miss every renewal) is reclaimed as a failed attempt — costs an attempt and follows the normal backoff/exhaustion schedule, same as any other failure (Stage 6: previously a free reset with no attempt cost). A heartbeat renews the lock every `HEARTBEAT_MS` while a send is genuinely still in flight, so an ordinary slow send never loses its lock on its own.
-- `sent`, `failed` and `cancelled` rows are deleted after `RETENTION_DAYS`; so are delivered outbox events.
+- `sent`, `failed` and `cancelled` rows are deleted after `RETENTION_DAYS`; so are outbox events that long after they were delivered or given up on.
 - The `Idempotency-Key` header is unique per API key for as long as the message row lives; a repeat with the SAME channel and payload returns the original message (`200`, `Idempotent-Replayed: true`) instead of sending twice. A repeat with a DIFFERENT channel or payload is a `409 IDEMPOTENCY_MISMATCH` — the key identifies one logical send, not a slot to overwrite. Other POSTs (retry, suppressions) take the same header with the platform's 24 h replay window.
 - Ids: messages are `msg_<time><random>`, the platform's one id format; every list answers `{ items, nextCursor }`.
 
@@ -148,7 +150,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `Worker` | `src/worker.js` | Delivery loop and maintenance |
 | `Channel` → `EmailChannel` | `src/channels/` | Outbound SMTP delivery, attachment fetching, retry classification |
 | `EmailTemplate` → concrete templates, `DbTemplate`, `Layout`, `TemplateRegistry`, `TemplateStore` | `src/templates/` | Escaped rendering, schema per template, operator templates with versions |
-| `Outbox`, `WebhookPublisher` | `src/outbox.js`, `src/net/webhook-publisher.js` | Delivery status events, at-least-once push to atc-webhook-out |
+| `Outbox`, `WebhookPublisher` | `src/outbox.js`, `src/net/webhook-publisher.js` | Delivery status events, at-least-once push to atc-webhook-out, dead events |
 | `MediaClient`, `AttachmentError` | `src/net/media-client.js` | Attachment bytes from atc-media with size and type checks |
 | `Html` | `src/html.js` | Static escaping helpers |
 
@@ -219,9 +221,9 @@ continued with a fresh span-id; untrusted or malformed, a fresh trace is started
 `X-Notify-Id` but no request-id or trace header. See
 [docs/READINESS.md](docs/READINESS.md) for the full contract.
 
-`notify_outbox{state="pending|dead"}` counts delivery events waiting for atc-webhook-out and events given up on after 20 attempts; a growing `pending` means atc-webhook-out is unreachable.
+`notify_outbox{state="pending|dead"}` counts delivery events waiting for atc-webhook-out and events given up on after 20 attempts; a growing `pending` means atc-webhook-out is unreachable, `dead` above 0 means events wait for `POST /v1/outbox/dead/requeue`.
 
-Audit forwarding is observable too: `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}` and `audit_forward_pending`. A rising `dropped`, or a `pending` that does not drain, means audit events are being lost or delayed; alert on it.
+Audit forwarding is observable too: `audit_forward_enabled`, `audit_forward_events_total{result="recorded|sent|dropped|failed"}`, `audit_forward_pending` and `audit_forward_refused_status` (the HTTP status with which the audit service currently refuses this one, for example 401 for a wrong key; 0 = none). A rising `dropped`, a `pending` that does not drain or a non-zero `refused_status` means audit events are being lost or delayed; alert on it.
 
 ## Backup / restore
 
