@@ -14,16 +14,19 @@ queued ──claim──▶ processing ──ok──▶ sent
 |---|---|---|
 | email | network errors, SMTP 4xx, 552, and any refusal of the login (`535`), greeting or sender | other SMTP 5xx about this message (bad mailbox, policy rejection) |
 
-`lastError` keeps the reason, e.g. `421 4.7.0 try again later` (retried) or `550 5.1.1 no such user` (failed immediately). A wrong SMTP password therefore holds the queue instead of failing it: repair `SMTP_URL`, restart, and the mail goes out.
+`lastError` keeps the reason, e.g. `mail server refused MAIL FROM: 421 4.7.0` (retried) or `1 of 1 recipients rejected (550 5.1.1)` (failed immediately). It has the code and enhanced status, not the server's text, which often repeats an address; look that up in the mail server's log by `X-Notify-Id`. A wrong SMTP password therefore holds the queue instead of failing it: repair `SMTP_URL`, restart, and the mail goes out.
 
 ## Several recipients
 
 The server answers for each recipient. Whoever was accepted never gets the message again; a deferred one (4xx) is tried again alone; a refused one (5xx) is final. While someone is deferred the message is `queued`; in the end it is `sent` only if everyone was accepted, otherwise `failed`:
 
 ```json
-{ "status": "failed", "lastError": "1 of 3 recipients rejected: gone@example.com: Can't send mail - all recipients were rejected: 550 5.1.1 no such user",
-  "rejected": [{ "email": "gone@example.com", "error": "… 550 5.1.1 no such user", "permanent": true }] }
+{ "status": "failed", "lastError": "2 of 3 recipients rejected (550 5.1.1)",
+  "rejected": [{ "field": "to", "email": "gone@example.com", "error": "550 5.1.1", "permanent": true },
+               { "field": "bcc", "error": "550 5.1.1", "permanent": true }] }
 ```
+
+Only a `to` is named. The message view and the events leave cc and bcc out, so a refused one is reported by its field.
 
 Do not send such a message again as a new one: `POST /v1/messages/<id>/retry` goes only to the recipients in `rejected`.
 

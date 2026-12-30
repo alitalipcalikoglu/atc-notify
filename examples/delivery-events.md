@@ -17,7 +17,7 @@ Both or neither; https only unless `ALLOW_INSECURE_URLS=true`. In the API/worker
 | Type | When | `data` |
 |---|---|---|
 | `message.sent` | The SMTP server accepted the mail for every recipient | The message view (`id`, `keyId`, `template`, `to`, `status`, `providerId`, `attempts`, `sentAt`, …) |
-| `message.failed` | The last attempt failed, a recipient was refused (`rejected` names them; the others have the mail), or a final error (bad address, `ATTACHMENT_UNAVAILABLE`, template error) | The message view with `lastError` |
+| `message.failed` | The last attempt failed, a recipient was refused (`rejected` names a `to`, and only the field of a cc or bcc; the others have the mail), or a final error (bad address, `ATTACHMENT_UNAVAILABLE`, template error) | The message view with `lastError` |
 | `message.cancelled` | `DELETE /v1/messages/:id` | The message view |
 | `message.bounced` | A bounce report arrived (`POST /v1/suppressions/events` or the signed hook) | `{ email, permanent, detail, source, suppressed, at }` |
 

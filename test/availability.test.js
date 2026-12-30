@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { test } from 'node:test';
+import { inspect } from 'node:util';
+import { requestOptions } from '@atc-web/atc-service-core/fastify';
 import { NotifyApi } from '../src/app.js';
 import { EmailChannel } from '../src/channels/email.js';
 import { Backoff } from '../src/queue.js';
@@ -61,15 +63,15 @@ async function smtp(t, reply) {
   return { mails, url: `smtp://user:pass@127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}` };
 }
 
-/** API, worker and a clock moved by hand, sending through `smtpUrl` or a recording transport. @param {import('node:test').TestContext} t @param {{ smtpUrl?: string, env?: Record<string, string> }} [o] */
-async function system(t, { smtpUrl, env = {} } = {}) {
+/** API, worker and a clock moved by hand, sending through `smtpUrl` or a recording transport. @param {import('node:test').TestContext} t @param {{ smtpUrl?: string, env?: Record<string, string>, log?: import('../src/types.js').MinimalLogger }} [o] */
+async function system(t, { smtpUrl, env = {}, log = silentLog } = {}) {
   const config = testConfig(env);
   const deps = testDeps(config);
   const recording = testEmailChannel(config);
   const channel = smtpUrl ? new EmailChannel({ templates, from: config.smtpFrom, smtpUrl }) : recording.channel;
   const clock = { t: Date.now() + 1_000 }; // ahead of the API's own clock: what it accepts is due
   const worker = new Worker({
-    queue: deps.queue, presence: testPresence(), channels: [channel], log: silentLog, suppressions: deps.suppressions, quota: deps.quota, outbox: deps.outbox, now: () => clock.t,
+    queue: deps.queue, presence: testPresence(), channels: [channel], log, suppressions: deps.suppressions, quota: deps.quota, outbox: deps.outbox, now: () => clock.t,
     options: { concurrency: config.workerConcurrency, pollMs: 50, retentionDays: 30, heartbeatMs: 1_000, drainMs: 1_000 },
   });
   const app = await new NotifyApi({ config, ...deps, presence: testPresence(), templates, channels: [channel], version: '1.0.0', logger: silentLog }).build();
@@ -111,8 +113,8 @@ test('a deferred recipient is tried again alone, a refused one fails the message
   await s.worker.tick();
   let m = await s.get(id);
   assert.deepEqual([m.status, m.attempts, m.sentAt], ['queued', 1, null]);
-  assert.match(m.lastError, /^2 of 3 recipients rejected: /);
-  assert.deepEqual(m.rejected.map((/** @type {any} */ r) => [r.email, r.permanent]), [['full@example.com', false], ['bad@example.com', true]]);
+  assert.equal(m.lastError, '2 of 3 recipients rejected (451 4.2.2, 550 5.1.1)');
+  assert.deepEqual(m.rejected, [{ field: 'to', email: 'full@example.com', error: '451 4.2.2', permanent: false }, { field: 'bcc', error: '550 5.1.1', permanent: true }]);
 
   full = false;
   s.clock.t += 10_000;
@@ -122,7 +124,7 @@ test('a deferred recipient is tried again alone, a refused one fails the message
   assert.match(server.mails[1].data, /^To: good@example\.com, full@example\.com$/m, 'the headers still name everyone');
   assert.doesNotMatch(server.mails[1].data, /bad@example\.com/);
   assert.equal(m.status, 'failed');
-  assert.deepEqual(m.rejected.map((/** @type {any} */ r) => r.email), ['bad@example.com']);
+  assert.deepEqual(m.rejected, [{ field: 'bcc', error: '550 5.1.1', permanent: true }]);
   const event = JSON.parse(s.outbox.due(s.clock.t).at(-1)?.data ?? '{}');
   assert.deepEqual([event.status, event.rejected.length], ['failed', 1]);
 
@@ -135,7 +137,7 @@ test('a deferred recipient is tried again alone, a refused one fails the message
   assert.deepEqual(s.queue.db.prepare("SELECT n FROM send_counts WHERE scope = 'rcpt:good@example.com'").get(), before);
   await s.worker.tick();
   assert.equal(server.mails.length, 2);
-  assert.deepEqual((await s.get(id)).rejected.map((/** @type {any} */ r) => r.email), ['bad@example.com']);
+  assert.deepEqual((await s.get(id)).rejected, m.rejected);
 });
 
 test('a message every recipient deferred is retried; the last attempt fails it', async (t) => {
@@ -226,4 +228,63 @@ test('a message a crashed worker held is taken up again within the default lock 
   s.clock.t += 30_001;
   await s.worker.tick();
   assert.equal((await s.get(id)).status, 'sent');
+});
+
+test('refused addresses reach neither logs, errors, events nor the views; only "to" is named, as everywhere', async (t) => {
+  const hidden = ['cc@hidden.example', 'bcc@hidden.example'];
+  /** @type {[string, (line: string) => string|undefined, RegExp][]} */
+  const cases = [
+    ['each recipient', (l) => (l.startsWith('RCPT') ? `550 5.1.1 ${l.slice(8)}: no such user` : undefined), /^3 of 3 recipients rejected \(550 5\.1\.1\)$/],
+    ['one recipient', (l) => (l.includes('bcc@') ? '550-5.1.1 <bcc@hidden.example>\r\n550 5.1.1 unknown' : undefined), /^1 of 3 recipients rejected \(550 5\.1\.1\)$/],
+    ['content', (l) => (l === 'DATA' ? '554 5.7.1 <bcc@hidden.example>: refused' : undefined), /^mail server refused DATA: 554 5\.7\.1$/],
+    ['login', (l) => (l.startsWith('AUTH') ? '535 bcc@hidden.example unknown' : undefined), /^mail server refused AUTH.*: 535$/],
+  ];
+  for (const [name, reply, lastError] of cases) {
+    const { url } = await smtp(t, reply);
+    /** @type {string[]} */
+    const lines = [];
+    const keep = (/** @type {any[]} */ ...args) => { lines.push(inspect(args, { depth: 10, showHidden: false })); };
+    const s = await system(t, { smtpUrl: url, env: { MAX_ATTEMPTS: '1' }, log: /** @type {any} */ ({ info: keep, warn: keep, error: keep, debug: keep }) });
+    const { id } = (await s.post({ ...emailBody, cc: [hidden[0]], bcc: [hidden[1]] })).json();
+    await s.worker.tick();
+    const list = await s.app.inject({ url: '/v1/messages?status=failed', headers: auth });
+    const event = s.outbox.due(s.clock.t).at(-1)?.data ?? '';
+    const m = await s.get(id);
+    assert.match(m.lastError, lastError, name);
+    assert.ok(lines.length > 0 && event.includes(id) && list.body.includes(id));
+    for (const text of [...lines, list.body, event, JSON.stringify(m)]) assert.doesNotMatch(text, /hidden\.example/, name);
+    assert.doesNotMatch(lines.join('\n'), /a@example\.com/, `${name}: not even "to" in the logs`);
+    const fields = m.rejected.map((/** @type {any} */ r) => [r.field, r.email]);
+    assert.deepEqual(fields, { 'each recipient': [['to', 'a@example.com'], ['cc', undefined], ['bcc', undefined]], 'one recipient': [['bcc', undefined]] }[name] ?? []);
+  }
+});
+
+test('one mailbox named twice in different spelling is refused and retried as one', async (t) => {
+  let full = true;
+  const server = await smtp(t, (l) => (l.startsWith('RCPT') && full ? '451 4.2.2 busy' : undefined));
+  const s = await system(t, { smtpUrl: server.url });
+  const { id } = (await s.post({ ...emailBody, to: ['A@example.com'], cc: ['a@example.com', 'b@example.com'] })).json();
+  await s.worker.tick();
+  assert.equal((await s.get(id)).rejected.length, 3);
+  full = false;
+  s.clock.t += 10_000;
+  await s.worker.tick();
+  assert.equal((await s.get(id)).status, 'sent');
+  assert.ok(server.mails.some((m) => m.rcpt.some((r) => r.toLowerCase() === 'a@example.com')), 'sent means the mailbox got it');
+});
+
+test('the request log leaves out addresses and unsubscribe tokens; a failed probe the server text', async (t) => {
+  const { stream } = /** @type {any} */ (requestOptions({ trustedProxies: [] }).logger); // the one stream every logger writes to
+  const lines = t.mock.method(stream, 'write', () => true).mock;
+  const { url } = await smtp(t, (l) => (l.startsWith('AUTH') ? '535 5.7.8 x@hidden.example unknown' : undefined));
+  const config = testConfig({ LOG_LEVEL: 'info' });
+  const channel = new EmailChannel({ templates, from: config.smtpFrom, smtpUrl: url });
+  const app = await new NotifyApi({ config, ...testDeps(config), presence: testPresence(), templates, channels: [channel], version: '1.0.0' }).build();
+  t.after(async () => { channel.close(); await app.close(); });
+  for (const path of ['/v1/messages?to=x@hidden.example', '/v1/suppressions/x%40hidden.example', '/v1/unsubscribe/dG9rZW4.mac', '/nope/x@hidden.example']) await app.inject({ url: path, headers: auth });
+  assert.equal((await app.inject({ url: '/ready' })).statusCode, 503);
+  const text = lines.calls.map((/** @type {any} */ c) => String(c.arguments[0])).join('');
+  assert.match(text, /"url":"\/v1\/messages"/);
+  assert.match(text, /mail server refused AUTH[^"]*: 535 5\.7\.8/);
+  assert.doesNotMatch(text, /hidden\.example|dG9rZW4/);
 });

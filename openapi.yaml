@@ -1113,7 +1113,7 @@ components:
             $ref: '#/components/schemas/Attachment'
         lastError:
           type: [string, 'null']
-          description: Error from the most recent failed attempt, truncated to 2000 characters.
+          description: Error from the most recent failed attempt. For a refusal by the mail server its command, code and enhanced status (`mail server refused DATA` followed by `554 5.7.1`), never the server's text or an address.
         providerId:
           type: [string, 'null']
           description: The mail's `Message-ID`, the same on every attempt, once a recipient was accepted.
@@ -1122,10 +1122,11 @@ components:
           description: Recipients the mail server refused (`permanent`) or deferred in the last attempts; everyone else has the message.
           items:
             type: object
-            required: [email, error, permanent]
+            required: [field, error, permanent]
             properties:
-              email: { type: string }
-              error: { type: string }
+              field: { type: string, enum: [to, cc, bcc] }
+              email: { type: string, description: Only for `to`; the message view does not show cc and bcc. }
+              error: { type: string, description: 'Code and enhanced status of the reply, e.g. `550 5.1.1`.' }
               permanent: { type: boolean }
         createdAt:
           type: string

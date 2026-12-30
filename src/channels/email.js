@@ -135,12 +135,13 @@ export class EmailChannel extends Channel {
    * @returns {import('../types.js').RejectedRecipient[]}
    */
   #rejected(recipients, rejected, errors) {
-    const names = new Map(recipients.map((r) => [EmailChannel.key(r), r]));
-    return rejected.map((r, i) => {
-      const address = typeof r === 'string' ? r : String(/** @type {{ address?: string }} */ (r)?.address ?? r);
+    /** @type {Map<string, Omit<import('../types.js').RejectedRecipient, 'email'>>} */
+    const refused = new Map(rejected.map((r, i) => {
       const err = errors[i];
-      return { email: names.get(EmailChannel.key(address)) ?? address, error: (err?.message ?? 'rejected by the mail server').slice(0, 500), permanent: err !== undefined && !this.isRetryable(err) };
-    });
+      return [EmailChannel.key(typeof r === 'string' ? r : String(/** @type {{ address?: string }} */ (r)?.address ?? r)), { error: EmailChannel.reply(err) ?? 'rejected', permanent: err !== undefined && !this.isRetryable(err) }];
+    }));
+    // By recipient, not by answer: the same mailbox may be named twice in different spelling.
+    return recipients.flatMap((email) => { const r = refused.get(EmailChannel.key(email)); return r ? [{ email, ...r }] : []; });
   }
 
   /**
@@ -180,8 +181,31 @@ export class EmailChannel extends Channel {
     return code < 500 || code === 552;
   }
 
+  /** Code and enhanced status (RFC 3463) of a mail server's reply, e.g. `550 5.1.1`; null when there was none. Its text may name anyone. @param {unknown} err */
+  static reply(err) {
+    const { responseCode: code, response } = /** @type {{ responseCode?: number, response?: string }} */ (err ?? {});
+    if (typeof code !== 'number') return null;
+    const status = /^\d{3}[ -]([245]\.\d{1,3}\.\d{1,3})(?![\w.])/.exec(String(response ?? ''))?.[1];
+    return status ? `${code} ${status}` : String(code);
+  }
+
+  /** @param {unknown} err @returns {string} */
+  describe(err) {
+    const e = /** @type {{ command?: string, code?: string, response?: string }} */ (err ?? {});
+    const reply = EmailChannel.reply(err);
+    if (reply) return `mail server refused ${e.command ?? 'the message'}: ${reply}`;
+    if (e.response) return `unexpected answer from the mail server${e.code ? ` (${e.code})` : ''}`;
+    if (e.code === 'EENVELOPE') return 'invalid sender or recipient address (EENVELOPE)';
+    return super.describe(err);
+  }
+
+  /** `/ready` shows and logs the reason, so it is described like a failed delivery. */
   async verify() {
-    await this.transport.verify();
+    try {
+      await this.transport.verify();
+    } catch (err) {
+      throw new Error(this.describe(err));
+    }
   }
 
   close() {

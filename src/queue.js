@@ -318,6 +318,18 @@ export class Queue {
     return row.delivery ? JSON.parse(row.delivery) : { accepted: [], rejected: [] };
   }
 
+  /**
+   * The refused recipients for the message view and events. Both show `to` only, so a refused cc or
+   * bcc is reported by its field, without the address: readers may not know it was a recipient at all.
+   * @param {MessageRow} row @returns {import('./types.js').RejectedView[]}
+   */
+  static rejected(row) {
+    const payload = JSON.parse(row.payload);
+    return Queue.delivery(row).rejected.map(({ email, error, permanent }) => (payload.to.includes(email)
+      ? { field: 'to', email, error, permanent }
+      : { field: payload.cc?.includes(email) ? 'cc' : 'bcc', error, permanent }));
+  }
+
   /** Recipients a retry would send to: everyone the mail server has not taken the message for. @param {MessageRow} row @returns {string[]} */
   static outstanding(row) {
     const payload = JSON.parse(row.payload);

@@ -198,7 +198,8 @@ chance to exit on its own.
   Maximum attempts: `MAX_ATTEMPTS` (default `16`, together 3 to 6.5 hours), tracked per row as `attempts`/`max_attempts`;
   once attempts reach the max, or a channel marks the failure non-retryable, the row moves to
   `failed` and stops being claimed. A 5xx is final only as the answer to `RCPT TO` or `DATA`; refused
-  logins, greetings and senders are retried. With several recipients only the deferred ones are sent to again. Jitter is always on; there is no jitter-free mode.
+  logins, greetings and senders are retried. With several recipients only the deferred ones are sent to again.
+  Errors, events and logs hold SMTP codes, not reply texts or recipient addresses. Jitter is always on; there is no jitter-free mode.
 - **Audit forwarding** (`src/net/audit-client.js`, `#send`): a separate, simpler scheme — up to
   `AuditClient.MAX_ATTEMPTS = 6` attempts per batch, with a sleep before every retry (not the
   first) of `min(30_000, 500 * 2^attempt)` ms (roughly 1 s, 2 s, 4 s, 8 s, 16 s, capped at 30 s) —

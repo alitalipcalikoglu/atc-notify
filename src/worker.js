@@ -8,17 +8,25 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Outbox } from './outbox.js';
 import { Queue as MessageQueue } from './queue.js';
 
-/** Some or all recipients were refused by the mail server; the others have the message. */
+/**
+ * Some or all recipients were refused by the mail server; the others have the message. Who they are
+ * stays out of the message and of the enumerable fields: both end up in logs and events.
+ */
 export class RecipientsRejectedError extends Error {
+  /** @type {import('./types.js').Delivery} */
+  #delivery;
+
   /** @param {import('./types.js').Delivery} delivery @param {string|null} providerId */
   constructor(delivery, providerId) {
     const { accepted, rejected } = delivery;
-    super(`${rejected.length} of ${accepted.length + rejected.length} recipients rejected: ${rejected.map((r) => `${r.email}: ${r.error}`).join('; ')}`);
+    super(`${rejected.length} of ${accepted.length + rejected.length} recipients rejected (${[...new Set(rejected.map((r) => r.error))].join(', ')})`);
     this.name = 'RecipientsRejectedError';
-    this.delivery = delivery;
+    this.#delivery = delivery;
     this.providerId = providerId;
     this.retryable = rejected.some((r) => !r.permanent);
   }
+
+  get delivery() { return this.#delivery; }
 }
 
 /**
@@ -210,7 +218,7 @@ export class Worker {
       if (!ok) { this.log.warn(meta, 'lock lost before this delivery could be recorded; result discarded, another worker already reclaimed it'); return; }
       this.log.info({ ...meta, providerId, durationMs: this.now() - started }, 'delivered');
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = channel ? channel.describe(err) : String(err);
       const retryable = /** @type {{ retryable?: boolean }} */ (err)?.retryable === false ? false : channel ? channel.isRetryable(err) : false;
       const updated = this.queue.db.transaction(() => {
         const { delivery, providerId } = err instanceof RecipientsRejectedError ? err : { delivery: undefined, providerId: null };
@@ -220,10 +228,17 @@ export class Worker {
       });
       if (!updated) { this.log.warn(meta, 'lock lost before this failure could be recorded; result discarded, another worker already reclaimed it'); return; }
       const level = updated.status === 'failed' ? 'error' : 'warn';
-      this.log[level]({ ...meta, err, status: updated.status, nextAttemptAt: updated.next_attempt_at }, 'delivery failed');
+      // Never `err` itself: a mail server's reply, on several of its fields, repeats the address.
+      this.log[level]({ ...meta, error: message, stack: Worker.#frames(err), status: updated.status, nextAttemptAt: updated.next_attempt_at }, 'delivery failed');
     } finally {
       clearInterval(heartbeat);
     }
+  }
+
+  /** Where an error that is not a mail server's answer came from, without its message. @param {unknown} err */
+  static #frames(err) {
+    if (!(err instanceof Error) || err instanceof RecipientsRejectedError || 'response' in err) return undefined;
+    return err.stack?.split('\n').filter((l) => l.startsWith('    at ')).join('\n');
   }
 
   /**

@@ -35,6 +35,15 @@ export class Channel {
     return /** @type {{ retryable?: boolean }} */ (err)?.retryable !== false;
   }
 
+  /**
+   * A failure from {@link deliver} in words fit for logs, events and `lastError`: no addresses.
+   * @param {unknown} err
+   * @returns {string}
+   */
+  describe(err) {
+    return (err instanceof Error ? err.message : String(err)).replace(/[^\s<>"',;:()]+@[^\s<>"',;:()]+/g, '[address]');
+  }
+
   /** Readiness probe; throws when the channel's backend is unreachable. */
   async verify() {}
 

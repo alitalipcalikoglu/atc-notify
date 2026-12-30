@@ -41,7 +41,7 @@ export class MessageView {
       attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
       lastError: row.last_error,
       providerId: row.provider_id,
-      rejected: MessageQueue.delivery(row).rejected,
+      rejected: MessageQueue.rejected(row),
       createdAt: iso(row.created_at),
       updatedAt: iso(row.updated_at),
       sentAt: iso(row.sent_at),
@@ -157,7 +157,7 @@ class Schemas {
       attachments: { type: 'array', items: { type: 'object', properties: { mediaId: { type: 'string' }, filename: { type: 'string' } } } },
       lastError: { type: 'string', nullable: true },
       providerId: { type: 'string', nullable: true },
-      rejected: { type: 'array', items: { type: 'object', properties: { email: { type: 'string' }, error: { type: 'string' }, permanent: { type: 'boolean' } } } },
+      rejected: { type: 'array', items: { type: 'object', properties: { field: { type: 'string' }, email: { type: 'string' }, error: { type: 'string' }, permanent: { type: 'boolean' } } } },
       createdAt: { type: 'string' },
       updatedAt: { type: 'string' },
       sentAt: { type: 'string', nullable: true },
@@ -243,12 +243,25 @@ export class NotifyApi {
     return seenAt !== null && now - seenAt < this.config.heartbeatMs * NotifyApi.PRESENCE_STALE_FACTOR ? 'running' : 'stopped';
   }
 
+  /**
+   * A request as logged: no query (`to`, `q`) and no path parameter that holds an address (a
+   * suppression, or an unsubscribe token, which also works as the link itself).
+   * @param {import('fastify').FastifyRequest} req
+   */
+  static #logRequest(req) {
+    const [path] = req.url.split('?');
+    const url = path.replace(/^(\/v1\/(?:unsubscribe|suppressions)\/)(?!events$).+/, '$1…').replace(/[^/]*(?:@|%40)[^/]*/gi, '…');
+    return { method: req.method, url, host: req.host, remoteAddress: req.ip, remotePort: req.socket?.remotePort };
+  }
+
   /** @returns {Promise<import('fastify').FastifyInstance>} */
   async build() {
     const { config } = this;
+    const request = requestOptions({ trustedProxies: config.trustedProxies, logger: this.logger, logLevel: config.logLevel });
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
-      ...requestOptions({ trustedProxies: config.trustedProxies, logger: this.logger, logLevel: config.logLevel }),
+      ...request,
+      ...(request.logger ? { logger: { ...request.logger, serializers: { req: NotifyApi.#logRequest } } } : {}),
       bodyLimit: config.bodyLimit,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false, discriminator: true } },
     });

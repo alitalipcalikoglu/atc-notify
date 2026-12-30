@@ -85,8 +85,17 @@
  * One recipient a mail server refused.
  * @typedef {object} RejectedRecipient
  * @property {string} email
- * @property {string} error
+ * @property {string} error       Code and enhanced status of the server's reply (`550 5.1.1`), never its text.
  * @property {boolean} permanent  False = refused for now; tried again while attempts are left.
+ */
+
+/**
+ * A refused recipient as shown outside: `email` only for `to`.
+ * @typedef {object} RejectedView
+ * @property {'to'|'cc'|'bcc'} field
+ * @property {string} [email]
+ * @property {string} error
+ * @property {boolean} permanent
  */
 
 /**

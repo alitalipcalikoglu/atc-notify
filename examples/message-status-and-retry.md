@@ -15,9 +15,9 @@ Fields that change over time:
 | `status` | `queued` → `processing` → `sent` or `failed` |
 | `attempts` | Failed attempts so far |
 | `nextAttemptAt` | When the worker will try again (only while `queued`) |
-| `lastError` | Last failure message, e.g. `421 4.7.0 try again later` |
+| `lastError` | Last failure message, e.g. `mail server refused MAIL FROM: 421 4.7.0` |
 | `providerId` | The mail's Message-ID, `<message id@sender domain>`, the same on every attempt |
-| `rejected` | Recipients the mail server refused or deferred: `[{ email, error, permanent }]`; empty once `sent` |
+| `rejected` | Recipients the mail server refused or deferred: `[{ field, email, error, permanent }]`, `email` only for `to`; empty once `sent` |
 | `sentAt` | Delivery time |
 
 ## List
@@ -38,7 +38,7 @@ curl -s "$NOTIFY/v1/messages?from=2026-12-01T00:00:00Z&to_date=2026-12-02T00:00:
 ```
 
 ```json
-{ "items": [ { "id": "…", "status": "failed", "lastError": "550 5.1.1 no such user", "...": "…" } ],
+{ "items": [ { "id": "…", "status": "failed", "lastError": "1 of 1 recipients rejected (550 5.1.1)", "...": "…" } ],
   "nextCursor": "eyJhdCI6MTc1ODAwMDAwMDAwMCwiaWQiOiJtc2df…" }
 ```
 
