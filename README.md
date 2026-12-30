@@ -133,7 +133,7 @@ Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Error
 - Failures retry with exponential backoff and jitter (`BACKOFF_BASE_MS` doubling up to `BACKOFF_CAP_MS`) until `MAX_ATTEMPTS`: with the defaults (5 s, 1 h, 16 attempts) for 3 to 6.5 hours.
 - Permanent failures stop immediately: SMTP 5xx replies to `RCPT TO` or `DATA` other than 552. A 5xx to the login, the greeting or the sender is about the account, not the message, and is retried.
 - Recipients are settled one by one. Those the server accepted never get the message again; deferred ones (4xx) are retried alone; the message is `sent` only when every recipient was accepted, otherwise it ends `failed` with the refused ones in `rejected`: the address for a `to`, only the field for a cc or bcc, which neither the message view nor the events show.
-- `lastError`, events and logs carry the SMTP command, code and enhanced status, never the server's text, which tends to repeat the address. The request log has paths without query, suppressed addresses or unsubscribe tokens.
+- `lastError`, events and logs carry the SMTP command, code and enhanced status, never the server's text, which tends to repeat the address. The request log names the route (`/v1/suppressions/:email`), never the URL: no query, address or unsubscribe token.
 - Messages with `transactional: true` are claimed before all other due mail.
 - Every attempt carries the same `Message-ID`, `<message id@domain of SMTP_FROM>`.
 - A message claimed longer than `LOCK_TTL_MS` without a heartbeat (crash, or an event-loop stall long enough to miss every renewal) is reclaimed as a failed attempt — costs an attempt and follows the normal backoff/exhaustion schedule, same as any other failure (Stage 6: previously a free reset with no attempt cost). A heartbeat renews the lock every `HEARTBEAT_MS` while a send is genuinely still in flight, so an ordinary slow send never loses its lock on its own.
@@ -169,7 +169,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 - Template data is escaped on output; button URLs must be `http(s)`; subjects are collapsed to one line to prevent header injection. Operator templates are plain substitutions into the same layout and are rendered with their sample before they are saved, so a template that drops its button URL or renders an empty subject is refused.
 - Attachments are fetched only through `MEDIA_URL` (never a caller-supplied URL), only for files whose record passes the MIME allow list and the byte budget, with redirects refused and a 30 s bound on the whole phase. Delivery events never carry template `data`.
 - Request bodies are capped at `BODY_LIMIT` bytes; unknown fields are rejected.
-- Template `data` is never returned by the API (it may contain personal data). Logs redact `Authorization`.
+- Template `data` is never returned by the API (it may contain personal data). Logs name the route, not the URL, and leave out headers, e-mail addresses and the query of URLs in error texts.
 - Container runs as the unprivileged `node` user.
 
 ## Out of scope by design

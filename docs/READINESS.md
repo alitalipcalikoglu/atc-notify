@@ -269,6 +269,11 @@ into another service's database.
   restart.
 
 ## Logging
+
+Request lines name the route (`req.url` is its pattern, with generated ids filled in), never the URL: no query string,
+address, search term or token. Error texts lose credentials, path and query of URLs, e-mail addresses and quoted JSON
+input (service-core `LogFields`).
+
 Fastify's default structured request logging is active (`config.logLevel`, or an injected
 `loggerInstance`), with `req.headers.authorization` redacted. `requestIdHeader: 'x-request-id'` is
 set in `src/app.js`, so per the vocabulary in
@@ -282,8 +287,8 @@ field names rather than the OBSERVABILITY.md vocabulary, even where a name happe
 what the vocabulary treats as the equivalent field for HTTP requests).
 
 Fields from the OBSERVABILITY.md vocabulary that `atc-notify` does **not** yet emit (`traceId`/`spanId`
-are now emitted — see Tracing below): a normalised `route`/`op` (only Fastify's implicit `req.url`
-is available), `upstream` / `upstreamMs` (`atc-notify` doesn't proxy), `service`, `version`, and `code`
+are now emitted — see Tracing below): a `route`/`op` field (`req.url` holds the
+route pattern), `upstream` / `upstreamMs` (`atc-notify` doesn't proxy), `service`, `version`, and `code`
 (present in the HTTP error body but not echoed into the log line itself).
 
 ## Tracing

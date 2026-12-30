@@ -243,25 +243,12 @@ export class NotifyApi {
     return seenAt !== null && now - seenAt < this.config.heartbeatMs * NotifyApi.PRESENCE_STALE_FACTOR ? 'running' : 'stopped';
   }
 
-  /**
-   * A request as logged: no query (`to`, `q`) and no path parameter that holds an address (a
-   * suppression, or an unsubscribe token, which also works as the link itself).
-   * @param {import('fastify').FastifyRequest} req
-   */
-  static #logRequest(req) {
-    const [path] = req.url.split('?');
-    const url = path.replace(/^(\/v1\/(?:unsubscribe|suppressions)\/)(?!events$).+/, '$1…').replace(/[^/]*(?:@|%40)[^/]*/gi, '…');
-    return { method: req.method, url, host: req.host, remoteAddress: req.ip, remotePort: req.socket?.remotePort };
-  }
-
   /** @returns {Promise<import('fastify').FastifyInstance>} */
   async build() {
     const { config } = this;
-    const request = requestOptions({ trustedProxies: config.trustedProxies, logger: this.logger, logLevel: config.logLevel });
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
-      ...request,
-      ...(request.logger ? { logger: { ...request.logger, serializers: { req: NotifyApi.#logRequest } } } : {}),
+      ...requestOptions({ trustedProxies: config.trustedProxies, logger: this.logger, logLevel: config.logLevel }),
       bodyLimit: config.bodyLimit,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false, discriminator: true } },
     });
