@@ -6,7 +6,7 @@ import { HeartbeatStore } from '../src/heartbeat-store.js';
 import { Backoff, Queue } from '../src/queue.js';
 import { SendQuota } from '../src/send-quota.js';
 import { SuppressionStore } from '../src/suppressions.js';
-import { Outbox } from '../src/outbox.js';
+import { Outbox } from '@atc-web/atc-service-core/outbox';
 import { UnsubscribeLinks } from '../src/unsubscribe.js';
 import { TemplateRegistry } from '../src/templates/registry.js';
 import { TemplateStore } from '../src/templates/template-store.js';
@@ -114,7 +114,7 @@ export function testPolicy(config, queue) {
     quota: new SendQuota(queue.db, { dailyDefault: config.dailySendLimit, perKey: config.keyDailyLimits, recipientHourly: config.recipientHourlyLimit }),
     unsubscribe: config.unsubscribe ? new UnsubscribeLinks(config.unsubscribe) : null,
     templateStore: new TemplateStore(queue.db),
-    outbox: new Outbox(queue.db),
+    outbox: new Outbox(queue.db, { source: 'atc-notify' }),
   };
 }
 

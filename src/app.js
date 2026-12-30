@@ -8,11 +8,11 @@ import { Ids } from '@atc-web/atc-service-core/ids';
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ApiKeyAuth } from './auth.js';
 import { IdempotencyConflictError, Queue as MessageQueue } from './queue.js';
-import { Outbox } from './outbox.js';
 import { DbTemplate } from './templates/db-template.js';
 import { TemplateExistsError } from './templates/template-store.js';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
+/** @typedef {import('@atc-web/atc-service-core/outbox').Outbox} Outbox */
 /** @typedef {import('./config.js').Config} Config */
 /** @typedef {import('./types.js').MessageRow} MessageRow */
 /** @typedef {import('./types.js').MessageStatus} MessageStatus */
@@ -385,7 +385,7 @@ export class NotifyApi {
     api.post('/outbox/dead/requeue', { ...admin, config: { idempotent: true, audit: AuditClient.route('atc-notify.outbox.requeue', () => null, (r, b) => ({ seqs: /** @type {any} */ (r.body)?.seqs, all: /** @type {any} */ (r.body)?.all === true, requeued: b?.requeued })) }, schema: { body: Schemas.requeue } }, async (request) => ({ requeued: outbox.requeueDead(/** @type {any} */ (request.body)) }));
   }
 
-  /** @param {import('./types.js').OutboxRow} e */
+  /** @param {import('@atc-web/atc-service-core/outbox').OutboxRow} e */
   static #deadEventView(e) {
     return { seq: e.seq, type: e.type, data: JSON.parse(e.data), attempts: e.attempts, lastError: e.last_error, createdAt: new Date(e.created_at).toISOString(), deadAt: new Date(/** @type {number} */ (e.dead_at)).toISOString() };
   }
@@ -472,7 +472,7 @@ export class NotifyApi {
       if (e.id !== undefined && !this.suppressions.seen(`${source}:${e.id}`, now)) { duplicates++; continue; }
       const wasSuppressed = this.suppressions.report(e, source, now);
       if (wasSuppressed) suppressed++;
-      if (e.type === 'bounce') this.outbox?.add('message.bounced', { email: e.email.toLowerCase(), permanent: e.permanent !== false, detail: e.detail ?? null, source, suppressed: Boolean(wasSuppressed), at: new Date(now).toISOString() }, now);
+      if (e.type === 'bounce') this.outbox?.add('message.bounced', { email: e.email.toLowerCase(), permanent: e.permanent !== false, detail: e.detail ?? null, source, suppressed: Boolean(wasSuppressed), at: new Date(now).toISOString() }, { now });
     }
     return { received: events.length, suppressed, duplicates };
   }
@@ -678,7 +678,7 @@ export class NotifyApi {
     const now = Date.now();
     const row = this.queue.db.transaction(() => {
       const r = this.queue.cancel(id, NotifyApi.#scope(request), now);
-      if (r) this.outbox?.add('message.cancelled', Outbox.messageData(r), now);
+      if (r) this.outbox?.add('message.cancelled', MessageQueue.eventData(r), { now });
       return r;
     });
     if (row) {

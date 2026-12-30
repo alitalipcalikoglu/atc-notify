@@ -147,3 +147,11 @@ test('config: MEDIA_URL and MEDIA_API_KEY come together, https only, MIME list v
   assert.equal(testConfig().maxScheduleDays, 30);
   assert.equal(config.media?.timeoutMs, 10_000);
 });
+
+test('attachments: an answer of atc-media that breaks off, at any of the three steps, is ATTACHMENT_UNAVAILABLE too', async () => {
+  const cut = () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"file":')); }, pull(c) { c.error(new TypeError('terminated')); } }));
+  for (const step of [/\/files\/[^/]+$/, /\/urls\?/, /\/original\?/]) {
+    const client = new MediaClient({ url: MEDIA, apiKey: 'm'.repeat(40), timeoutMs: 1_000 }, async (input, init) => (step.test(String(input)) ? cut() : fakeFetch(input, init)));
+    await assert.rejects(client.attachment({ mediaId: pdf }, { maxBytes: 2048, mimeTypes: ['application/pdf'] }), (err) => err instanceof AttachmentError && err.message === 'ATTACHMENT_UNAVAILABLE: atc-media: terminated', String(step));
+  }
+});

@@ -1,15 +1,15 @@
 import { NotifyApi } from './app.js';
 import { AuditClient } from '@atc-web/atc-service-core/audit';
+import { WebhookOutClient } from '@atc-web/atc-service-core/events';
 import { readServiceVersion } from '@atc-web/atc-service-core/fastify';
 import { Lifecycle } from '@atc-web/atc-service-core/lifecycle';
 import { ConsoleLogger } from '@atc-web/atc-service-core/log';
+import { Outbox } from '@atc-web/atc-service-core/outbox';
 import { EmailChannel } from './channels/email.js';
 import { Config } from './config.js';
 import { Database } from './db.js';
 import { HeartbeatStore } from './heartbeat-store.js';
 import { MediaClient } from './net/media-client.js';
-import { WebhookPublisher } from './net/webhook-publisher.js';
-import { Outbox } from './outbox.js';
 import { Backoff, Queue } from './queue.js';
 import { TemplateRegistry } from './templates/registry.js';
 import { TemplateStore } from './templates/template-store.js';
@@ -55,12 +55,8 @@ export class Application {
     this.suppressions = new SuppressionStore(this.db, { softBounceLimit: config.softBounceLimit, softBounceWindowMs: config.softBounceWindowDays * 86_400_000 });
     this.quota = new SendQuota(this.db, { dailyDefault: config.dailySendLimit, perKey: config.keyDailyLimits, recipientHourly: config.recipientHourlyLimit });
     this.unsubscribe = config.unsubscribe ? new UnsubscribeLinks(config.unsubscribe) : null;
-    this.outbox = new Outbox(this.db, { enabled: config.webhookOut !== null });
-    this.publisher = config.webhookOut ? new WebhookPublisher(config.webhookOut) : null;
-    /** The outbox delivery pass in flight, awaited at shutdown. @type {Promise<unknown>} */
-    this.publishing = Promise.resolve();
-    /** @type {NodeJS.Timeout|null} */
-    this.publishTimer = null;
+    this.outbox = new Outbox(this.db, { source: 'atc-notify', enabled: config.webhookOut !== null });
+    this.webhookOut = config.webhookOut ? new WebhookOutClient(config.webhookOut) : null;
     this.media = config.media ? new MediaClient(config.media) : null;
     this.channels = [new EmailChannel({
       templates: this.templates, from: config.smtpFrom, smtpUrl: config.smtpUrl, unsubscribe: this.unsubscribe,
@@ -141,8 +137,8 @@ export class Application {
     if (this.app) steps.push(() => this.app?.close());
     if (this.worker) steps.push(() => /** @type {Worker} */ (this.worker).stop());
     steps.push(() => { for (const ch of this.channels) ch.close(); });
-    // The outbox publisher runs where the worker runs; the pass in flight finishes (bounded by WEBHOOK_OUT_TIMEOUT_MS) before audit drains.
-    steps.push(async () => { if (this.publishTimer) clearInterval(this.publishTimer); this.publishTimer = null; await this.publishing; });
+    // The outbox publisher runs where the worker runs; the event on its way finishes (bounded by WEBHOOK_OUT_TIMEOUT_MS) before audit drains.
+    steps.push(() => this.outbox.stop());
     steps.push(async () => { const left = await this.audit.drain({ timeoutMs: config.auditDrainMs }); if (left.pending) log.warn(left, 'audit backlog not delivered within AUDIT_DRAIN_MS; the remaining events are lost'); });
     steps.push(() => this.audit.close());
     steps.push(() => this.db.close());
@@ -164,18 +160,9 @@ export class Application {
       log.info({ role }, 'worker-only process: no HTTP listener');
     }
     if (this.worker) this.worker.start();
-    if (runsWorker && this.publisher) {
-      const publisher = this.publisher;
-      const publishLog = log.child({ component: 'outbox' });
-      let busy = false;
-      const publish = () => {
-        if (busy) return;
-        busy = true;
-        this.publishing = this.outbox.publishDue(publisher, publishLog).catch((err) => publishLog.error({ err }, 'outbox delivery failed')).finally(() => { busy = false; });
-      };
-      this.publishTimer = setInterval(publish, Application.PUBLISH_MS);
-      this.publishTimer.unref();
-      publish();
+    if (runsWorker && this.webhookOut) {
+      this.outbox.logger = log.child({ component: 'outbox' });
+      this.outbox.start(this.webhookOut, { intervalMs: Application.PUBLISH_MS });
     }
     if (process.send) process.send('ready'); // PM2 wait_ready
   }

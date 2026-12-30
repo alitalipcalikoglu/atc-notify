@@ -144,20 +144,6 @@
  */
 
 /**
- * Row shape of the `outbox` table.
- * @typedef {object} OutboxRow
- * @property {number} seq
- * @property {string} type
- * @property {string} data
- * @property {number} created_at
- * @property {number} next_at
- * @property {number} attempts
- * @property {number|null} sent_at
- * @property {string|null} last_error
- * @property {number|null} dead_at  When its last attempt failed; it is not retried until requeued.
- */
-
-/**
  * @typedef {object} EmailPayload
  * @property {'email'} channel
  * @property {string} template

@@ -1,3 +1,5 @@
+import { ResponseBody } from '@atc-web/atc-service-core/http';
+
 /**
  * An attachment that cannot be fetched from atc-media: unknown or deleted file, a MIME type that
  * is not allowed, too many bytes, or atc-media unreachable. Never retried: the next attempt would
@@ -50,7 +52,7 @@ export class MediaClient {
   /** @param {Response} res @param {string} what */
   static async #fail(res, what) {
     let message = `atc-media ${what} responded ${res.status}`;
-    try { const j = await res.json(); if (j?.error?.message) message = `atc-media: ${j.error.message}`; } catch { /* not JSON */ }
+    try { const j = JSON.parse(await ResponseBody.snippet(res)); if (j?.error?.message) message = `atc-media: ${j.error.message}`; } catch { /* not JSON */ }
     return new AttachmentError(message);
   }
 
@@ -60,19 +62,29 @@ export class MediaClient {
    * @param {{ maxBytes: number, mimeTypes: string[], signal?: AbortSignal }} limits  `maxBytes`: what is left of the message's budget.
    * @returns {Promise<{ filename: string, contentType: string, content: Buffer }>}
    */
-  async attachment(a, { maxBytes, mimeTypes, signal }) {
+  async attachment(a, limits) {
+    try {
+      return await this.#fetchChecked(a, limits);
+    } catch (err) {
+      if (err instanceof AttachmentError) throw err;
+      throw new AttachmentError(`atc-media: ${err instanceof Error ? err.message : String(err)}`); // the answer broke off or is not what atc-media sends
+    }
+  }
+
+  /** @param {import('../types.js').Attachment} a @param {{ maxBytes: number, mimeTypes: string[], signal?: AbortSignal }} limits */
+  async #fetchChecked(a, { maxBytes, mimeTypes, signal }) {
     const id = encodeURIComponent(a.mediaId);
     const meta = await this.#call('GET', `/v1/files/${id}`, { signal });
     if (meta.status === 404) throw new AttachmentError(`media file ${a.mediaId} not found`);
     if (!meta.ok) throw await MediaClient.#fail(meta, 'file');
-    const file = /** @type {{ file: { name: string, mime: string, size: number, deletedAt: string|null } }} */ (await meta.json()).file;
+    const file = /** @type {{ file: { name: string, mime: string, size: number, deletedAt: string|null } }} */ (await ResponseBody.json(meta)).file;
     if (file.deletedAt) throw new AttachmentError(`media file ${a.mediaId} is deleted`);
     if (!mimeTypes.includes(file.mime)) throw new AttachmentError(`media file ${a.mediaId} has type ${file.mime}, which is not an allowed attachment type`);
     if (file.size > maxBytes) throw new AttachmentError(`attachments exceed the ${maxBytes}-byte budget left for this message (${a.mediaId} is ${file.size} bytes)`);
 
     const signed = await this.#call('POST', `/v1/files/${id}/urls?ttl=60`, { signal });
     if (!signed.ok) throw await MediaClient.#fail(signed, 'urls');
-    const original = /** @type {{ urls: { original: { url: string } } }} */ (await signed.json()).urls.original;
+    const original = /** @type {{ urls: { original: { url: string } } }} */ (await ResponseBody.json(signed)).urls.original;
     const u = new URL(original.url);
     const res = await this.#call('GET', `${u.pathname}${u.search}`, { auth: false, signal });
     if (!res.ok) throw await MediaClient.#fail(res, 'download');

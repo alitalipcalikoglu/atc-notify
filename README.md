@@ -156,7 +156,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 | `Worker` | `src/worker.js` | Delivery loop and maintenance |
 | `Channel` → `EmailChannel` | `src/channels/` | Outbound SMTP delivery, attachment fetching, retry classification |
 | `EmailTemplate` → concrete templates, `DbTemplate`, `Layout`, `TemplateRegistry`, `TemplateStore` | `src/templates/` | Escaped rendering, schema per template, operator templates with versions |
-| `Outbox`, `WebhookPublisher` | `src/outbox.js`, `src/net/webhook-publisher.js` | Delivery status events, at-least-once push to atc-webhook-out, dead events |
+| `Outbox`, `WebhookOutClient` | `@atc-web/atc-service-core` | Delivery status events, at-least-once push to atc-webhook-out, dead events |
 | `MediaClient`, `AttachmentError` | `src/net/media-client.js` | Attachment bytes from atc-media with size and type checks |
 | `Html` | `src/html.js` | Static escaping helpers |
 

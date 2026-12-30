@@ -330,6 +330,20 @@ export class Queue {
       : { field: payload.cc?.includes(email) ? 'cc' : 'bcc', error, permanent }));
   }
 
+  /**
+   * The body of a `message.*` event: the public view minus template data (PII).
+   * @param {MessageRow} row
+   */
+  static eventData(row) {
+    const payload = JSON.parse(row.payload);
+    const iso = (/** @type {number|null} */ ms) => (ms === null ? null : new Date(ms).toISOString());
+    return {
+      id: row.id, keyId: row.api_key_id, channel: row.channel, status: row.status, template: payload.template, to: payload.to,
+      attempts: row.attempts, maxAttempts: row.max_attempts, lastError: row.last_error, providerId: row.provider_id, rejected: Queue.rejected(row),
+      sendAt: iso(row.send_at), createdAt: iso(row.created_at), updatedAt: iso(row.updated_at), sentAt: iso(row.sent_at),
+    };
+  }
+
   /** Recipients a retry would send to: everyone the mail server has not taken the message for. @param {MessageRow} row @returns {string[]} */
   static outstanding(row) {
     const payload = JSON.parse(row.payload);

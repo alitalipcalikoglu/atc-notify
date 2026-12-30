@@ -1,5 +1,6 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
+import { WebhookOutClient } from '@atc-web/atc-service-core/events';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
 
@@ -162,7 +163,7 @@ export class Config {
       media: Config.#parsePeer(r, 'MEDIA'),
       maxAttachmentBytes: r.integer('MAX_ATTACHMENT_BYTES', 10 * 1024 * 1024, { min: 1_024, max: 100 * 1024 * 1024 }),
       attachmentMimeTypes,
-      webhookOut: Config.#parsePeer(r, 'WEBHOOK_OUT'),
+      webhookOut: WebhookOutClient.parseEnv(r, { timeoutMs: 10_000, maxTimeoutMs: 30_000, minKeyLength: Config.MIN_SECRET_LENGTH }),
     });
   }
 

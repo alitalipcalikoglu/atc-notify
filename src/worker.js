@@ -1,11 +1,11 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
+/** @typedef {import('@atc-web/atc-service-core/outbox').Outbox} Outbox */
 /** @typedef {import('./queue.js').Queue} Queue */
 /** @typedef {import('./heartbeat-store.js').HeartbeatStore} HeartbeatStore */
 /** @typedef {import('./types.js').MessageRow} MessageRow */
 /** @typedef {import('./types.js').MinimalLogger} MinimalLogger */
 /** @typedef {import('./channels/channel.js').Channel<any>} AnyChannel */
-import { Outbox } from './outbox.js';
 import { Queue as MessageQueue } from './queue.js';
 
 /**
@@ -212,7 +212,7 @@ export class Worker {
       const providerId = await this.#send(channel, row, payload);
       const ok = this.queue.db.transaction(() => {
         const marked = this.queue.markSent(row.id, ownerToken, providerId, this.now());
-        if (marked && this.outbox) this.outbox.add('message.sent', Outbox.messageData(/** @type {MessageRow} */ (this.queue.get(row.id, null))), this.now());
+        if (marked && this.outbox) this.outbox.add('message.sent', MessageQueue.eventData(/** @type {MessageRow} */ (this.queue.get(row.id, null))), { now: this.now() });
         return marked;
       });
       if (!ok) { this.log.warn(meta, 'lock lost before this delivery could be recorded; result discarded, another worker already reclaimed it'); return; }
@@ -223,7 +223,7 @@ export class Worker {
       const updated = this.queue.db.transaction(() => {
         const { delivery, providerId } = err instanceof RecipientsRejectedError ? err : { delivery: undefined, providerId: null };
         const u = this.queue.markFailure(row, ownerToken, message, { final: !retryable, now: this.now(), delivery, providerId });
-        if (u?.status === 'failed' && this.outbox) this.outbox.add('message.failed', Outbox.messageData(u), this.now());
+        if (u?.status === 'failed' && this.outbox) this.outbox.add('message.failed', MessageQueue.eventData(u), { now: this.now() });
         return u;
       });
       if (!updated) { this.log.warn(meta, 'lock lost before this failure could be recorded; result discarded, another worker already reclaimed it'); return; }
