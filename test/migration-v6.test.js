@@ -33,7 +33,7 @@ test('migration 6 rebuilds messages with the wider status set, copies template a
       { id: 'msg_mgx1k2ab0123456789abcdef', status: 'queued', template: 'generic', recipient: 'ali@example.com', send_at: null, idempotency_key: 'k-1' },
     ]);
     const indexes = /** @type {{ name: string }[]} */ (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()).map((r) => r.name);
-    assert.deepEqual(indexes, ['messages_due', 'messages_idempotency', 'messages_list', 'messages_recipient', 'messages_retention', 'messages_template']);
+    assert.deepEqual(indexes, ['messages_claim', 'messages_due', 'messages_idempotency', 'messages_list', 'messages_recipient', 'messages_retention', 'messages_template']);
     assert.throws(() => db.prepare("UPDATE messages SET status = 'bogus' WHERE id = 'msg_mgx1k2ab0123456789abcdef'").run(), /CHECK/);
     db.prepare("UPDATE messages SET status = 'scheduled' WHERE id = 'msg_mgx1k2ab0123456789abcdef'").run();
 

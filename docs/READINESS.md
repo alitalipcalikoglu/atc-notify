@@ -54,10 +54,10 @@ have.
 Migration mechanism: `Database.MIGRATIONS` is an ordered, append-only array of SQL strings.
 `PRAGMA user_version` tracks how many have been applied. On every open, `#migrate()` runs each
 not-yet-applied migration inside `BEGIN`/`COMMIT` (with `ROLLBACK` on error) and advances
-`user_version`. There are 7 migrations: the initial schema; the Stage 6 lease ownership (`owner_token`) and
+`user_version`. There are 8 migrations: the initial schema; the Stage 6 lease ownership (`owner_token`) and
 `worker_heartbeat` table; the Stage 6.1 `call_started_at` column; the suppression list, bounce events
 and the request hash for idempotent hooks; the platform `Idempotency-Key` table; scheduling, operator templates and
-the delivery event `outbox`; `outbox.dead_at` for events that used up their attempts (backfilled from the attempt count). Each has been applied against an existing database by the
+the delivery event `outbox`; `outbox.dead_at` for events that used up their attempts (backfilled from the attempt count); and `messages.priority` and `messages.delivery` (what is settled per recipient) with the claim index `messages_claim`. Each has been applied against an existing database by the
 test suite.
 
 Fresh install: the DB file doesn't exist, `mkdirSync` creates the parent directory, migration 0
@@ -180,7 +180,7 @@ chance to exit on its own.
   (`AbortSignal.timeout`) — a constructor default in `AuditClient`, not wired to any env var from
   `Application` (only `target` is passed in; `flushMs`=2000, `batchSize`=200 and `timeoutMs`=5000
   all stay at their built-in defaults today).
-- `LOCK_TTL_MS` (default `120_000` ms, range `5_000`–`600_000`, upper bound added in Stage 6): how
+- `LOCK_TTL_MS` (default `30_000` ms, range `5_000`–`600_000`, upper bound added in Stage 6): how
   long a claimed (`processing`) message's lease lasts without a heartbeat before it becomes
   reclaimable as a failed attempt (`Queue#reclaimExpired`, previously `reapStale`'s unconditional
   free reset). It does not affect shutdown timing: the drain and force-exit delays derive from
@@ -195,9 +195,10 @@ chance to exit on its own.
 - **Queued deliveries** (`src/queue.js`, `Backoff` class + `Queue.markFailure`): exponential
   backoff with **equal jitter** — `delay = half + random() * half`, where `half = min(capMs, baseMs
   * 2^(attempt-1)) / 2`. Defaults: `BACKOFF_BASE_MS=5000`, `BACKOFF_CAP_MS=3_600_000` (1 hour cap).
-  Maximum attempts: `MAX_ATTEMPTS` (default `8`), tracked per row as `attempts`/`max_attempts`;
+  Maximum attempts: `MAX_ATTEMPTS` (default `16`, together 3 to 6.5 hours), tracked per row as `attempts`/`max_attempts`;
   once attempts reach the max, or a channel marks the failure non-retryable, the row moves to
-  `failed` and stops being claimed. Jitter is always on; there is no jitter-free mode.
+  `failed` and stops being claimed. A 5xx is final only as the answer to `RCPT TO` or `DATA`; refused
+  logins, greetings and senders are retried. With several recipients only the deferred ones are sent to again. Jitter is always on; there is no jitter-free mode.
 - **Audit forwarding** (`src/net/audit-client.js`, `#send`): a separate, simpler scheme — up to
   `AuditClient.MAX_ATTEMPTS = 6` attempts per batch, with a sleep before every retry (not the
   first) of `min(30_000, 500 * 2^attempt)` ms (roughly 1 s, 2 s, 4 s, 8 s, 16 s, capped at 30 s) —
@@ -205,7 +206,7 @@ chance to exit on its own.
   flush (every `flushMs` = 2000 ms by default) rather than dropped; it is only dropped outright on
   a definitive non-429 4xx response from the audit service.
 - **Manual retry** (`POST /v1/messages/:id/retry`): resets `attempts` to `0` and `status` to
-  `queued` immediately — bypasses backoff for the next attempt. Only allowed from the `failed`
+  `queued` immediately — bypasses backoff for the next attempt, and counts against the send quotas. Only allowed from the `failed`
   state (`409` otherwise).
 
 ## Idempotency
@@ -214,7 +215,7 @@ chance to exit on its own.
   (api_key_id, idempotency_key) WHERE idempotency_key IS NOT NULL`); the insert uses `ON CONFLICT
   ... DO NOTHING` and then re-reads the existing row (`Queue.enqueue`), verified by
   `queue.test.js`.
-- `POST /v1/messages` **with** the same `idempotencyKey` but a DIFFERENT channel or payload: Stage
+- `POST /v1/messages` **with** the same `idempotencyKey` but a DIFFERENT channel, payload or `sendAt`: Stage
   6 fix — `409 IDEMPOTENCY_CONFLICT` (`IdempotencyConflictError`), not a silent `200` with the
   stale original content. Before Stage 6, `enqueue()` never compared the replay's payload against
   the stored row at all, so a key reused for a different send would appear to succeed while
@@ -233,8 +234,8 @@ chance to exit on its own.
   real gap, stated plainly rather than implied safe.
 - Actual delivery (SMTP send): not idempotent from the recipient's perspective. A retry after an
   ambiguous outcome (e.g. the SMTP server accepted before the socket closed) can produce a
-  duplicate email. The only correlation token offered downstream is the `X-Notify-Id` mail header —
-  deduplication on that id is the mail pipeline's responsibility, not something `atc-notify` enforces.
+  duplicate email. The correlation tokens offered downstream are the `Message-ID`, the same on every attempt, and the
+  `X-Notify-Id` mail header — deduplication on them is the mail pipeline's responsibility, not something `atc-notify` enforces.
 
 ## Backup
 State that needs to survive a disk loss: the single SQLite file at `DB_PATH` (plus its `-wal`/
@@ -286,7 +287,7 @@ is available), `upstream` / `upstreamMs` (`atc-notify` doesn't proxy), `service`
 
 ## Tracing
 `atc-notify` parses an inbound `traceparent` via `@atc-web/atc-service-core`'s `registerRequestContext`,
-trust-gated on `TRUST_PROXY_HOPS` (same boundary as `X-Forwarded-*`, per OBSERVABILITY.md): trusted, the
+trust-gated on `TRUSTED_PROXIES` (same boundary as `X-Forwarded-*`, per OBSERVABILITY.md): trusted, the
 caller's trace-id is continued with a fresh span-id for this hop; untrusted or malformed, a fresh
 trace is started. Both `traceId`/`spanId` are logged on every request line (post-production Phase
 5). `atc-notify` does already accept and log an inbound `X-Request-Id` (`requestIdHeader:

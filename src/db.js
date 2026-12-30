@@ -174,5 +174,14 @@ export class Database extends CoreDatabase {
     CREATE INDEX outbox_dead ON outbox (dead_at) WHERE dead_at IS NOT NULL;
     CREATE INDEX outbox_sent ON outbox (sent_at) WHERE sent_at IS NOT NULL;
     `,
+    // 8: v1.47. priority 1 = transactional mail, claimed before everything else; delivery = JSON
+    // { accepted: [address], rejected: [{ email, error, permanent }] } once a server answered per recipient.
+    `
+    ALTER TABLE messages ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN delivery TEXT;
+    UPDATE messages SET priority = 1 WHERE json_extract(payload, '$.transactional') = 1;
+    CREATE INDEX messages_claim ON messages (priority, next_attempt_at, created_at) WHERE status IN ('queued', 'scheduled');
+    CREATE INDEX soft_bounces_last ON soft_bounces (last_at);
+    `,
   ];
 }

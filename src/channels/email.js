@@ -1,3 +1,4 @@
+import { domainToASCII } from 'node:url';
 import nodemailer from 'nodemailer';
 import { AttachmentError } from '../net/media-client.js';
 import { Channel } from './channel.js';
@@ -27,6 +28,10 @@ export class EmailChannel extends Channel {
   static ATTACHMENT_WORST_CASE_MS = 30_000;
   /** Worst-case duration of one delivery: attachments first, then the SMTP conversation. Sizes the shutdown timers. */
   static WORST_CASE_MS = EmailChannel.ATTACHMENT_WORST_CASE_MS + EmailChannel.SMTP_WORST_CASE_MS;
+  /** The SMTP commands whose refusal is about this one message; every other one is about the session, the account or the sender. */
+  static MESSAGE_COMMANDS = new Set(['RCPT TO', 'DATA']);
+  /** Replies that ask for (better) authentication, whichever command they answer (RFC 4954). */
+  static AUTH_CODES = new Set([530, 534, 535, 538]);
 
   /**
    * @param {object} opts
@@ -43,6 +48,8 @@ export class EmailChannel extends Channel {
     this.unsubscribe = unsubscribe;
     this.templates = templates;
     this.from = from;
+    /** Right side of every `Message-ID`: the sender's own domain. */
+    this.domain = /@([a-z0-9.-]+)>?\s*$/i.exec(from)?.[1].toLowerCase() ?? 'localhost';
     this.media = media;
     this.attachmentLimits = attachmentLimits;
     this.transport = transport ?? EmailChannel.createTransport(smtpUrl ?? 'json:');
@@ -71,11 +78,21 @@ export class EmailChannel extends Channel {
     return /** @type {MailTransport} */ (/** @type {unknown} */ (transport));
   }
 
+  /** An address in comparable form: lower case, the domain as it goes over the wire. @param {string} email */
+  static key(email) {
+    const at = email.lastIndexOf('@');
+    return `${email.slice(0, at)}@${domainToASCII(email.slice(at + 1)) || email.slice(at + 1)}`.toLowerCase();
+  }
+
   /**
+   * The headers name every recipient; the envelope only the ones still waiting for this mail. The
+   * `Message-ID` is the message's own, so receivers can recognise a repeated attempt.
    * @param {string} messageId
    * @param {EmailPayload} payload
+   * @param {string[]} [skip]
+   * @returns {Promise<import('../types.js').DeliveryResult>}
    */
-  async deliver(messageId, payload) {
+  async deliver(messageId, payload, skip = []) {
     /** @type {ReturnType<typeof this.templates.render>} */
     let rendered;
     try {
@@ -85,7 +102,11 @@ export class EmailChannel extends Channel {
       throw Object.assign(err instanceof Error ? err : new Error(String(err)), { retryable: false });
     }
     const attachments = await this.#attachments(payload.attachments ?? []);
-    const info = await this.transport.sendMail({
+    const done = new Set(skip.map(EmailChannel.key));
+    const recipients = [...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])].filter((r) => !done.has(EmailChannel.key(r)));
+    const mail = {
+      messageId: `<${messageId}@${this.domain}>`,
+      envelope: { from: this.from, to: recipients },
       from: this.from,
       to: payload.to,
       cc: payload.cc,
@@ -96,8 +117,30 @@ export class EmailChannel extends Channel {
       text: rendered.text,
       ...(attachments.length ? { attachments } : {}),
       headers: { 'X-Notify-Id': messageId, ...(payload.unsubscribe && this.unsubscribe ? this.unsubscribe.headers(payload.to[0]) : {}) },
+    };
+    try {
+      const info = await this.transport.sendMail(mail);
+      return { providerId: info.messageId, rejected: this.#rejected(recipients, info.rejected ?? [], info.rejectedErrors ?? []) };
+    } catch (err) {
+      // Nobody was accepted: the server still answered for each recipient, and those answers may differ.
+      const e = /** @type {{ rejected?: unknown[], rejectedErrors?: Error[] }} */ (err);
+      if (!e?.rejectedErrors?.length) throw err;
+      return { providerId: null, rejected: this.#rejected(recipients, e.rejected ?? [], e.rejectedErrors) };
+    }
+  }
+
+  /**
+   * The refused recipients under the names the message has for them, each with the server's reason.
+   * @param {string[]} recipients @param {unknown[]} rejected @param {Error[]} errors  Same order as `rejected`.
+   * @returns {import('../types.js').RejectedRecipient[]}
+   */
+  #rejected(recipients, rejected, errors) {
+    const names = new Map(recipients.map((r) => [EmailChannel.key(r), r]));
+    return rejected.map((r, i) => {
+      const address = typeof r === 'string' ? r : String(/** @type {{ address?: string }} */ (r)?.address ?? r);
+      const err = errors[i];
+      return { email: names.get(EmailChannel.key(address)) ?? address, error: (err?.message ?? 'rejected by the mail server').slice(0, 500), permanent: err !== undefined && !this.isRetryable(err) };
     });
-    return info.messageId;
   }
 
   /**
@@ -122,14 +165,18 @@ export class EmailChannel extends Channel {
   }
 
   /**
-   * Permanent SMTP replies (5xx: bad mailbox, policy rejection) and errors marked `retryable: false`
-   * (a template that does not render) fail immediately; 4xx and network errors retry. 552 "exceeded storage" often clears, so it retries too.
+   * A 5xx reply about this message (`RCPT TO`: bad mailbox, `DATA`: policy rejection) and errors marked
+   * `retryable: false` (a template that does not render) fail immediately; 4xx and network errors retry.
+   * 552 "exceeded storage" often clears, so it retries too. So does a 5xx reply to anything else: a refused
+   * login, greeting or sender hits every message alike and ends when the operator repairs the account, so
+   * giving up on it would fail the whole queue for good.
    * @param {unknown} err
    */
   isRetryable(err) {
     if (/** @type {{ retryable?: boolean }} */ (err)?.retryable === false) return false;
-    const code = /** @type {{ responseCode?: number }} */ (err)?.responseCode;
+    const { responseCode: code, command } = /** @type {{ responseCode?: number, command?: string }} */ (err ?? {});
     if (typeof code !== 'number') return true;
+    if (EmailChannel.AUTH_CODES.has(code) || (command !== undefined && !EmailChannel.MESSAGE_COMMANDS.has(command))) return true;
     return code < 500 || code === 552;
   }
 

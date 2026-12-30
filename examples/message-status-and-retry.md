@@ -16,7 +16,8 @@ Fields that change over time:
 | `attempts` | Failed attempts so far |
 | `nextAttemptAt` | When the worker will try again (only while `queued`) |
 | `lastError` | Last failure message, e.g. `421 4.7.0 try again later` |
-| `providerId` | SMTP Message-ID returned by the server, e.g. `<1a2b3c@example.com>` |
+| `providerId` | The mail's Message-ID, `<message id@sender domain>`, the same on every attempt |
+| `rejected` | Recipients the mail server refused or deferred: `[{ email, error, permanent }]`; empty once `sent` |
 | `sentAt` | Delivery time |
 
 ## List
@@ -57,7 +58,7 @@ After fixing the cause (partner endpoint back up, DNS corrected):
 curl -s -X POST $NOTIFY/v1/messages/<id>/retry -H "Authorization: Bearer $KEY"
 ```
 
-`200` with the message back in `queued`, `attempts` reset to 0. Only `failed` messages can be retried: anything else answers `409 NOT_RETRYABLE` with the current status in the message.
+`200` with the message back in `queued`, `attempts` reset to 0. Only `failed` messages can be retried: anything else answers `409 NOT_RETRYABLE` with the current status in the message. The mail goes to the recipients that have not got it, and those count against the send quotas again: `429 QUOTA_EXCEEDED` leaves the message `failed`.
 
 ## Retry many failed messages at once
 
@@ -72,7 +73,7 @@ curl -s -X POST $NOTIFY/v1/messages/retry -H "Authorization: Bearer $KEY" -H 'Co
 { "retried": 143, "stoppedByQuota": false }
 ```
 
-Oldest failure first. Unlike a single retry, each message is counted against the send quotas again, as a fresh send would be: the first message that would break `DAILY_SEND_LIMIT` or `RECIPIENT_HOURLY_LIMIT` stops the run with `stoppedByQuota: true` and the rest stay `failed`; call again when the quota window has moved. `retried: 0` with `stoppedByQuota: false` means nothing matched. An `admin` key retries every key's messages; other keys only their own. Pitfall: a message that failed because of a bad address or a missing attachment fails again on retry; filter with `template` and `since` so a retry round does not re-send known-bad messages.
+Oldest failure first. As with a single retry, each message is counted against the send quotas again: the first message that would break `DAILY_SEND_LIMIT` or `RECIPIENT_HOURLY_LIMIT` stops the run with `stoppedByQuota: true` and the rest stay `failed`; call again when the quota window has moved. `retried: 0` with `stoppedByQuota: false` means nothing matched. An `admin` key retries every key's messages; other keys only their own. Pitfall: a message that failed because of a bad address or a missing attachment fails again on retry; filter with `template` and `since` so a retry round does not re-send known-bad messages.
 
 ## Cancel a message
 
@@ -91,5 +92,3 @@ watch -n1 'curl -s $NOTIFY/metrics -H "Authorization: Bearer $KEY" | grep -E "no
 ```
 
 `notify_oldest_queued_age_seconds` growing means deliveries are stuck; check `lastError` on the oldest queued items.
-
-A manual retry starts the attempt counter over and is not counted against the send quotas again: the message was admitted when it was accepted, and its recipients were counted then.

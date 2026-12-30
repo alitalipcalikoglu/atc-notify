@@ -151,5 +151,5 @@ test('Worker: stop() is bounded by drainMs even if an in-flight send never resol
   assert.ok(elapsed < 1_000, `stop() must not hang forever; took ${elapsed}ms with drainMs=100`);
   assert.equal(errors.length, 1, 'logs exactly the drain-timeout error');
   assert.match(errors[0][1], /drain timed out/);
-  neverResolve(); // let the abandoned promise settle so it doesn't leak into later tests
+  neverResolve({ providerId: null, rejected: [] }); // let the abandoned promise settle so it doesn't leak into later tests
 });

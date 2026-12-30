@@ -52,7 +52,7 @@ export class Application {
     });
     this.templateStore = new TemplateStore(this.db);
     this.templates = TemplateRegistry.withDefaults(this.templateStore);
-    this.suppressions = new SuppressionStore(this.db, { softBounceLimit: config.softBounceLimit });
+    this.suppressions = new SuppressionStore(this.db, { softBounceLimit: config.softBounceLimit, softBounceWindowMs: config.softBounceWindowDays * 86_400_000 });
     this.quota = new SendQuota(this.db, { dailyDefault: config.dailySendLimit, perKey: config.keyDailyLimits, recipientHourly: config.recipientHourlyLimit });
     this.unsubscribe = config.unsubscribe ? new UnsubscribeLinks(config.unsubscribe) : null;
     this.outbox = new Outbox(this.db, { enabled: config.webhookOut !== null });

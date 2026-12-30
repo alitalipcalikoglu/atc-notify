@@ -28,6 +28,17 @@ export class Backoff {
     const half = exp / 2;
     return Math.round(half + this.random() * half);
   }
+
+  /**
+   * How long a message that keeps failing is retried: the sum of the waits between `attempts` attempts,
+   * with the least and the most jitter.
+   * @param {number} attempts
+   */
+  window(attempts) {
+    let maxMs = 0;
+    for (let i = 1; i < attempts; i++) maxMs += Math.min(this.capMs, this.baseMs * 2 ** (i - 1));
+    return { minMs: maxMs / 2, maxMs };
+  }
 }
 
 /**
@@ -71,7 +82,7 @@ class MessageCursor {
 export class Queue {
   static COLUMNS = `id, api_key_id, idempotency_key, channel, payload, status, attempts, max_attempts,
     next_attempt_at, locked_until, last_error, provider_id, created_at, updated_at, sent_at, owner_token,
-    call_started_at, request_hash, send_at, template, recipient`;
+    call_started_at, request_hash, send_at, template, recipient, priority, delivery`;
 
   /** Statuses a message can still be taken out of the queue from. */
   static CANCELLABLE = /** @type {const} */ (['queued', 'scheduled']);
@@ -89,25 +100,25 @@ export class Queue {
     this.stmt = {
       insert: db.prepare(`
         INSERT INTO messages (id, api_key_id, idempotency_key, channel, payload, status, attempts,
-          max_attempts, next_attempt_at, created_at, updated_at, request_hash, send_at, template, recipient)
-        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_attempts, next_attempt_at, created_at, updated_at, request_hash, send_at, template, recipient, priority)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (api_key_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`),
       byIdempotency: db.prepare(`SELECT ${C} FROM messages WHERE api_key_id = ? AND idempotency_key = ?`),
       byId: db.prepare(`SELECT ${C} FROM messages WHERE id = ? AND (? IS NULL OR api_key_id = ?)`),
       claim: db.prepare(`
         UPDATE messages SET status = 'processing', locked_until = ?, owner_token = ?, updated_at = ?
         WHERE id IN (
-          SELECT id FROM messages WHERE status IN ('queued', 'scheduled') AND next_attempt_at <= ?
+          SELECT id FROM messages INDEXED BY messages_claim WHERE priority = ? AND status IN ('queued', 'scheduled') AND next_attempt_at <= ?
           ORDER BY next_attempt_at, created_at LIMIT ?
         )
         RETURNING ${C}`),
       sent: db.prepare(`
-        UPDATE messages SET status = 'sent', provider_id = ?, locked_until = NULL, owner_token = NULL, last_error = NULL,
+        UPDATE messages SET status = 'sent', provider_id = COALESCE(?, provider_id), delivery = NULL, locked_until = NULL, owner_token = NULL, last_error = NULL,
           call_started_at = NULL, sent_at = ?, updated_at = ?
         WHERE id = ? AND status = 'processing' AND owner_token = ?`),
       failure: db.prepare(`
         UPDATE messages SET attempts = attempts + 1, status = ?, next_attempt_at = ?, locked_until = NULL, owner_token = NULL,
-          call_started_at = NULL, last_error = ?, updated_at = ?
+          call_started_at = NULL, last_error = ?, delivery = COALESCE(?, delivery), provider_id = COALESCE(?, provider_id), updated_at = ?
         WHERE id = ? AND status = 'processing' AND owner_token = ?
         RETURNING ${C}`),
       heartbeat: db.prepare(`UPDATE messages SET locked_until = ? WHERE id = ? AND owner_token = ? AND status = 'processing'`),
@@ -125,7 +136,7 @@ export class Queue {
         WHERE id = ? AND (? IS NULL OR api_key_id = ?) AND status IN ('queued', 'scheduled')
         RETURNING ${C}`),
       retry: db.prepare(`
-        UPDATE messages SET status = 'queued', attempts = 0, next_attempt_at = ?, last_error = NULL, updated_at = ?
+        UPDATE messages SET status = 'queued', attempts = 0, next_attempt_at = ?, last_error = NULL, delivery = json_set(delivery, '$.rejected', json('[]')), updated_at = ?
         WHERE id = ? AND (? IS NULL OR api_key_id = ?) AND status = 'failed'
         RETURNING ${C}`),
       counts: db.prepare(`SELECT status, COUNT(*) AS n FROM messages GROUP BY status`),
@@ -150,7 +161,7 @@ export class Queue {
     const sendAt = input.sendAt != null && input.sendAt > now ? input.sendAt : null;
     const result = this.stmt.insert.run(
       id, input.apiKeyId, key, input.channel, payloadJson, sendAt === null ? 'queued' : 'scheduled', this.maxAttempts, sendAt ?? now, now, now, input.requestHash ?? null,
-      sendAt, input.payload.template, (input.payload.to[0] ?? '').toLowerCase(),
+      sendAt, input.payload.template, (input.payload.to[0] ?? '').toLowerCase(), input.payload.transactional === true ? 1 : 0,
     );
     if (result.changes === 1) {
       return { row: /** @type {MessageRow} */ (this.stmt.byId.get(id, input.apiKeyId, input.apiKeyId)), created: true };
@@ -169,14 +180,20 @@ export class Queue {
 
   /**
    * Atomically move up to `limit` due messages to `processing`, all under one fresh `owner_token`,
-   * and return them.
+   * and return them. Transactional mail (a password reset someone is waiting for) goes first, whatever
+   * else is due; within a priority the longest due first.
    * @param {number} limit
    * @param {number} [now]
    * @returns {MessageRow[]}
    */
   claim(limit, now = Date.now()) {
     if (limit <= 0) return [];
-    return /** @type {MessageRow[]} */ (this.stmt.claim.all(now + this.lockTtlMs, randomUUID(), now, now, limit));
+    const token = randomUUID();
+    const take = (/** @type {number} */ priority, /** @type {number} */ n) => /** @type {MessageRow[]} */ (this.stmt.claim.all(now + this.lockTtlMs, token, now, priority, now, n));
+    return this.db.transaction(() => {
+      const first = take(1, limit);
+      return first.length < limit ? [...first, ...take(0, limit - first.length)] : first;
+    });
   }
 
   /**
@@ -196,18 +213,18 @@ export class Queue {
    * @param {MessageRow} row  The row as returned by {@link claim}.
    * @param {string} ownerToken
    * @param {string} error
-   * @param {{ final?: boolean, now?: number }} [opts]
+   * @param {{ final?: boolean, now?: number, delivery?: import('./types.js').Delivery, providerId?: string|null }} [opts]  `delivery`: what is settled per recipient by now.
    * @returns {MessageRow|undefined} Undefined both when the schedule allows no more attempts
    *   without a written row (never happens: see status logic) and, meaningfully, when the lease
    *   had already moved on — the caller must not treat that as a normal completion.
    */
-  markFailure(row, ownerToken, error, { final = false, now = Date.now() } = {}) {
+  markFailure(row, ownerToken, error, { final = false, now = Date.now(), delivery, providerId = null } = {}) {
     const attempts = row.attempts + 1;
     const exhausted = final || attempts >= row.max_attempts;
     /** @type {MessageStatus} */
     const status = exhausted ? 'failed' : 'queued';
     const nextAt = exhausted ? row.next_attempt_at : now + this.backoff.delay(attempts);
-    const rows = /** @type {MessageRow[]} */ (this.stmt.failure.all(status, nextAt, error.slice(0, 2000), now, row.id, ownerToken));
+    const rows = /** @type {MessageRow[]} */ (this.stmt.failure.all(status, nextAt, error.slice(0, 2000), delivery ? JSON.stringify(delivery) : null, providerId, now, row.id, ownerToken));
     return rows[0];
   }
 
@@ -294,6 +311,18 @@ export class Queue {
           : /** @type {MessageRow} */ (this.markFailure(row, ownerToken, error, { now }));
       });
     });
+  }
+
+  /** What is settled per recipient so far. @param {MessageRow} row @returns {import('./types.js').Delivery} */
+  static delivery(row) {
+    return row.delivery ? JSON.parse(row.delivery) : { accepted: [], rejected: [] };
+  }
+
+  /** Recipients a retry would send to: everyone the mail server has not taken the message for. @param {MessageRow} row @returns {string[]} */
+  static outstanding(row) {
+    const payload = JSON.parse(row.payload);
+    const { accepted } = Queue.delivery(row);
+    return [...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])].filter((r) => !accepted.includes(r));
   }
 
   /** Live in-flight count, for an API-only process that has no in-process Worker to ask. */

@@ -6,6 +6,20 @@ import { setTimeout as sleep } from 'node:timers/promises';
 /** @typedef {import('./types.js').MinimalLogger} MinimalLogger */
 /** @typedef {import('./channels/channel.js').Channel<any>} AnyChannel */
 import { Outbox } from './outbox.js';
+import { Queue as MessageQueue } from './queue.js';
+
+/** Some or all recipients were refused by the mail server; the others have the message. */
+export class RecipientsRejectedError extends Error {
+  /** @param {import('./types.js').Delivery} delivery @param {string|null} providerId */
+  constructor(delivery, providerId) {
+    const { accepted, rejected } = delivery;
+    super(`${rejected.length} of ${accepted.length + rejected.length} recipients rejected: ${rejected.map((r) => `${r.email}: ${r.error}`).join('; ')}`);
+    this.name = 'RecipientsRejectedError';
+    this.delivery = delivery;
+    this.providerId = providerId;
+    this.retryable = rejected.some((r) => !r.permanent);
+  }
+}
 
 /**
  * Background delivery loop. Claims due messages into a rolling pool (up to `concurrency` in
@@ -110,8 +124,10 @@ export class Worker {
 
   /**
    * Messages left `processing` by a crash count as a failed attempt and follow the backoff
-   * schedule. Called once at startup — every `processing` row at that point is necessarily from a
-   * previous life of this process — and again, differently labeled, from the in-loop sweep.
+   * schedule. At startup this takes only rows whose lock has already run out: a younger one may belong
+   * to another worker on the same database, and after a quick restart it is this process's own previous
+   * life. Those wait for the in-loop sweep, which runs every poll, so a crash delays a message by at
+   * most `LOCK_TTL_MS`.
    */
   recover() {
     const recovered = this.queue.reclaimExpired(this.now(), 'interrupted by restart');
@@ -185,7 +201,7 @@ export class Worker {
         for (const field of /** @type {const} */ (['to', 'cc', 'bcc'])) if (payload[field]) payload[field] = this.suppressions.partition(payload[field], { transactional: payload.transactional === true }).allowed;
         if (!payload.to.length) throw Object.assign(new Error('every recipient is suppressed'), { retryable: false });
       }
-      const providerId = await channel.deliver(row.id, payload);
+      const providerId = await this.#send(channel, row, payload);
       const ok = this.queue.db.transaction(() => {
         const marked = this.queue.markSent(row.id, ownerToken, providerId, this.now());
         if (marked && this.outbox) this.outbox.add('message.sent', Outbox.messageData(/** @type {MessageRow} */ (this.queue.get(row.id, null))), this.now());
@@ -197,7 +213,8 @@ export class Worker {
       const message = err instanceof Error ? err.message : String(err);
       const retryable = /** @type {{ retryable?: boolean }} */ (err)?.retryable === false ? false : channel ? channel.isRetryable(err) : false;
       const updated = this.queue.db.transaction(() => {
-        const u = this.queue.markFailure(row, ownerToken, message, { final: !retryable, now: this.now() });
+        const { delivery, providerId } = err instanceof RecipientsRejectedError ? err : { delivery: undefined, providerId: null };
+        const u = this.queue.markFailure(row, ownerToken, message, { final: !retryable, now: this.now(), delivery, providerId });
         if (u?.status === 'failed' && this.outbox) this.outbox.add('message.failed', Outbox.messageData(u), this.now());
         return u;
       });
@@ -207,6 +224,26 @@ export class Worker {
     } finally {
       clearInterval(heartbeat);
     }
+  }
+
+  /**
+   * One attempt for the recipients nobody has settled yet. The message counts as sent only when every
+   * one of them was accepted; a refusal is an error that carries who got it and who did not, so the next
+   * attempt goes to the deferred ones alone.
+   * @param {AnyChannel} channel @param {MessageRow} row @param {import('./types.js').EmailPayload} payload
+   * @returns {Promise<string|null>}
+   */
+  async #send(channel, row, payload) {
+    const before = MessageQueue.delivery(row);
+    const refused = before.rejected.filter((r) => r.permanent);
+    const skip = [...before.accepted, ...refused.map((r) => r.email)];
+    const due = [...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])].filter((r) => !skip.includes(r));
+    // Whoever was still due may have been suppressed since the last attempt.
+    const result = due.length ? await channel.deliver(row.id, payload, skip) : { providerId: row.provider_id, rejected: [] };
+    const rejected = [...refused, ...result.rejected];
+    if (!rejected.length) return result.providerId;
+    const names = new Set(result.rejected.map((r) => r.email));
+    throw new RecipientsRejectedError({ accepted: [...before.accepted, ...due.filter((r) => !names.has(r))], rejected }, result.providerId);
   }
 
   /** In-loop counterpart to {@link recover}: catches a message whose lock expired without a heartbeat, without waiting for a restart. */
@@ -222,6 +259,7 @@ export class Worker {
     const purged = this.queue.purge(now - this.options.retentionDays * 86_400_000);
     if (purged) this.log.info({ purged }, 'purged finished messages past retention');
     this.quota?.purge(now);
+    this.suppressions?.purge(now);
     this.outbox?.prune(now - this.options.retentionDays * 86_400_000);
     const staleHeartbeats = this.presence.purgeStale(now, Worker.MAINTENANCE_INTERVAL_MS * 5);
     if (staleHeartbeats) this.log.debug({ staleHeartbeats }, 'purged stale worker_heartbeat rows');

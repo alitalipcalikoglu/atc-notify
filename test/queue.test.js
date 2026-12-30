@@ -7,7 +7,7 @@ import { Backoff, IdempotencyConflictError } from '../src/queue.js';
 const backoffMs = (attempt, base, cap, random) => new Backoff(base, cap, random).delay(attempt);
 import { testConfig, testQueue } from './helpers.js';
 
-const config = testConfig();
+const config = testConfig({ LOCK_TTL_MS: '120000' });
 const payload = { channel: 'email', template: 'generic', to: ['a@example.com'], data: {} };
 
 test('backoffMs grows exponentially with equal jitter and respects the cap', () => {

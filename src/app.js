@@ -41,6 +41,7 @@ export class MessageView {
       attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
       lastError: row.last_error,
       providerId: row.provider_id,
+      rejected: MessageQueue.delivery(row).rejected,
       createdAt: iso(row.created_at),
       updatedAt: iso(row.updated_at),
       sentAt: iso(row.sent_at),
@@ -156,6 +157,7 @@ class Schemas {
       attachments: { type: 'array', items: { type: 'object', properties: { mediaId: { type: 'string' }, filename: { type: 'string' } } } },
       lastError: { type: 'string', nullable: true },
       providerId: { type: 'string', nullable: true },
+      rejected: { type: 'array', items: { type: 'object', properties: { email: { type: 'string' }, error: { type: 'string' }, permanent: { type: 'boolean' } } } },
       createdAt: { type: 'string' },
       updatedAt: { type: 'string' },
       sentAt: { type: 'string', nullable: true },
@@ -246,11 +248,11 @@ export class NotifyApi {
     const { config } = this;
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
-      ...requestOptions({ trustProxyHops: config.trustProxyHops, logger: this.logger, logLevel: config.logLevel }),
+      ...requestOptions({ trustedProxies: config.trustedProxies, logger: this.logger, logLevel: config.logLevel }),
       bodyLimit: config.bodyLimit,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false, discriminator: true } },
     });
-    registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
+    registerRequestContext(app, { trustedProxies: config.trustedProxies });
     app.decorateRequest('apiKeyId', '');
     app.decorateRequest('apiKeyRole', 'readwrite');
     app.setErrorHandler(this.#errorHandler);
@@ -626,7 +628,12 @@ export class NotifyApi {
       if (payload.unsubscribe) return reply.code(400).send({ error: { code: 'VALIDATION_FAILED', message: 'a transactional message cannot carry an unsubscribe link' } });
     }
     // Hashed before the suppression filter below changes the payload: a replay must match what the caller sent, not what was deliverable at the time.
-    const requestHash = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    const requestHash = createHash('sha256').update(JSON.stringify(sendAt === null ? payload : { ...payload, sendAt })).digest('hex');
+    // A replay is answered before the suppression list and the quota are looked at: it sends nothing.
+    if (idempotencyKey && this.queue.findIdempotent(request.apiKeyId, idempotencyKey)) {
+      const { row } = this.queue.enqueue({ apiKeyId: request.apiKeyId, idempotencyKey, channel: payload.channel, payload, requestHash, sendAt }, now);
+      return reply.header('location', `/v1/messages/${row.id}`).header(Idempotency.REPLAYED, 'true').code(200).send(MessageView.from(row));
+    }
     /** @type {string[]} */
     const suppressed = [];
     for (const field of /** @type {const} */ (['to', 'cc', 'bcc'])) {
@@ -637,11 +644,6 @@ export class NotifyApi {
       if (!payload[field].length && field !== 'to') delete payload[field];
     }
     if (!payload.to.length) return reply.code(422).send({ error: { code: 'RECIPIENTS_SUPPRESSED', message: 'every "to" address is suppressed', details: suppressed.map((email) => ({ email })) } });
-    // A replay (same key, same payload after the same suppression filter) is answered before the quota is looked at.
-    if (idempotencyKey && this.queue.findIdempotent(request.apiKeyId, idempotencyKey)) {
-      const { row } = this.queue.enqueue({ apiKeyId: request.apiKeyId, idempotencyKey, channel: payload.channel, payload, requestHash, sendAt }, now);
-      return reply.header('location', `/v1/messages/${row.id}`).header(Idempotency.REPLAYED, 'true').code(200).send(MessageView.from(row));
-    }
     const recipients = [...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])];
     // Quota check and enqueue in one transaction, so several API processes cannot each admit the last slot.
     const outcome = this.queue.db.transaction(() => {
@@ -651,11 +653,7 @@ export class NotifyApi {
       if (r.created) this.quota.record(request.apiKeyId, recipients, now);
       return { ...r, over: null };
     });
-    if (outcome.over) {
-      const over = outcome.over;
-      reply.header('retry-after', String(over.retryAfterSec));
-      return reply.code(429).send({ error: { code: 'QUOTA_EXCEEDED', message: over.scope === 'key' ? `this key may send to ${over.limit} recipients per day` : `${over.recipient} may get ${over.limit} mails per hour`, details: [{ scope: over.scope, limit: over.limit, retryAfterSec: over.retryAfterSec }] } });
-    }
+    if (outcome.over) return NotifyApi.#overQuota(reply, outcome.over);
     const { row, created } = /** @type {{ row: import('./types.js').MessageRow, created: boolean }} */ (outcome);
     request.log.info({ messageId: row.id, channel: row.channel, created, suppressed: suppressed.length }, created ? 'message queued' : 'idempotent replay');
     reply.header('location', `/v1/messages/${row.id}`);
@@ -692,6 +690,27 @@ export class NotifyApi {
     return reply.code(409).send({ error: { code: 'NOT_CANCELLABLE', message: `message is ${existing.status}, only ${MessageQueue.CANCELLABLE.join(' or ')} messages can be cancelled` } });
   };
 
+  /** @param {import('fastify').FastifyReply} reply @param {NonNullable<ReturnType<import('./send-quota.js').SendQuota['check']>>} over */
+  static #overQuota(reply, over) {
+    reply.header('retry-after', String(over.retryAfterSec));
+    return reply.code(429).send({ error: { code: 'QUOTA_EXCEEDED', message: over.scope === 'key' ? `this key may send to ${over.limit} recipients per day` : `${over.recipient} may get ${over.limit} mails per hour`, details: [{ scope: over.scope, limit: over.limit, retryAfterSec: over.retryAfterSec }] } });
+  }
+
+  /**
+   * Re-queue one failed message, counted against its key's quota like a fresh send to whoever has not
+   * got it yet. Runs inside the caller's transaction.
+   * @param {MessageRow} row @param {string|null} scope @param {number} now
+   * @returns {{ over: ReturnType<import('./send-quota.js').SendQuota['check']>, row?: MessageRow }}
+   */
+  #requeue(row, scope, now) {
+    const recipients = MessageQueue.outstanding(row);
+    const over = this.quota.check(row.api_key_id, recipients, now);
+    if (over) return { over };
+    const retried = this.queue.retry(row.id, scope, now);
+    if (retried) this.quota.record(row.api_key_id, recipients, now);
+    return { over: null, row: retried };
+  }
+
   /**
    * Re-queue many failed messages at once. Each one is counted against the key's quota again, as a
    * fresh send would be; the first message that would break a quota stops the run.
@@ -705,10 +724,9 @@ export class NotifyApi {
       let retried = 0;
       let stoppedByQuota = false;
       for (const row of this.queue.failedCandidates({ apiKeyId: scope, template: b.template, since: b.since ? Date.parse(b.since) : undefined, limit: b.limit ?? 100 })) {
-        const payload = JSON.parse(row.payload);
-        const recipients = [...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])];
-        if (this.quota.check(row.api_key_id, recipients, now)) { stoppedByQuota = true; break; }
-        if (this.queue.retry(row.id, scope, now)) { this.quota.record(row.api_key_id, recipients, now); retried++; }
+        const r = this.#requeue(row, scope, now);
+        if (r.over) { stoppedByQuota = true; break; }
+        if (r.row) retried++;
       }
       return { retried, stoppedByQuota };
     });
@@ -726,13 +744,15 @@ export class NotifyApi {
   /** @type {import('fastify').RouteHandlerMethod} */
   #retryMessage = async (request, reply) => {
     const { id } = /** @type {{ id: string }} */ (request.params);
-    const row = this.queue.retry(id, NotifyApi.#scope(request));
-    if (row) {
-      request.log.info({ messageId: id }, 'message manually re-queued');
-      return MessageView.from(row);
-    }
-    const existing = this.queue.get(id, NotifyApi.#scope(request));
+    const scope = NotifyApi.#scope(request);
+    const existing = this.queue.get(id, scope);
     if (!existing) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'message not found' } });
+    const outcome = this.queue.db.transaction(() => (existing.status === 'failed' ? this.#requeue(existing, scope, Date.now()) : null));
+    if (outcome?.over) return NotifyApi.#overQuota(reply, outcome.over);
+    if (outcome?.row) {
+      request.log.info({ messageId: id }, 'message manually re-queued');
+      return MessageView.from(outcome.row);
+    }
     return reply.code(409).send({ error: { code: 'NOT_RETRYABLE', message: `message is ${existing.status}, only failed messages can be retried` } });
   };
 

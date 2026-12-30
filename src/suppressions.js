@@ -20,18 +20,22 @@ import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
 export class SuppressionStore {
   /**
    * @param {Database} db
-   * @param {{ softBounceLimit: number }} opts  Soft bounces (mailbox full, greylisting) before an address is suppressed.
+   * @param {{ softBounceLimit: number, softBounceWindowMs: number }} opts  Soft bounces (mailbox full, greylisting) before an address is suppressed, none of them longer than the window after the one before.
    */
-  constructor(db, { softBounceLimit }) {
+  constructor(db, { softBounceLimit, softBounceWindowMs }) {
     this.db = db;
     this.softBounceLimit = softBounceLimit;
+    this.softBounceWindowMs = softBounceWindowMs;
+    const rank = (/** @type {string} */ column) => `CASE ${column} ${SuppressionStore.STRENGTH.map((r, i) => `WHEN '${r}' THEN ${i}`).join(' ')} END`;
     this.stmt = {
       get: db.prepare('SELECT email, reason, source, note, created_at FROM suppressions WHERE email = ?'),
       add: db.prepare(`INSERT INTO suppressions (email, reason, source, note, created_at) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (email) DO UPDATE SET reason = excluded.reason, source = excluded.source, note = excluded.note, created_at = excluded.created_at`),
+        ON CONFLICT (email) DO UPDATE SET reason = excluded.reason, source = excluded.source, note = excluded.note, created_at = excluded.created_at
+        WHERE ${rank('excluded.reason')} >= ${rank('suppressions.reason')}`),
       remove: db.prepare('DELETE FROM suppressions WHERE email = ?'),
       soft: db.prepare(`INSERT INTO soft_bounces (email, count, last_at) VALUES (?, 1, ?)
-        ON CONFLICT (email) DO UPDATE SET count = count + 1, last_at = excluded.last_at RETURNING count`),
+        ON CONFLICT (email) DO UPDATE SET count = CASE WHEN last_at < ? THEN 1 ELSE count + 1 END, last_at = excluded.last_at RETURNING count`),
+      softPurge: db.prepare('DELETE FROM soft_bounces WHERE last_at < ?'),
       softClear: db.prepare('DELETE FROM soft_bounces WHERE email = ?'),
       seen: db.prepare('INSERT OR IGNORE INTO bounce_events (id, at) VALUES (?, ?)'),
       purgeSeen: db.prepare('DELETE FROM bounce_events WHERE at < ?'),
@@ -39,6 +43,9 @@ export class SuppressionStore {
       byReason: db.prepare('SELECT reason, COUNT(*) AS n FROM suppressions GROUP BY reason'),
     };
   }
+
+  /** Reasons from weakest to strongest. The last three also stop transactional mail, so a later, weaker report must not take their place. */
+  static STRENGTH = Object.freeze(['unsubscribe', 'complaint', 'soft_bounce', 'hard_bounce', 'manual']);
 
   /** How long a handled provider event id is remembered. */
   static SEEN_TTL_MS = 7 * 86_400_000;
@@ -62,6 +69,8 @@ export class SuppressionStore {
   get(email) { return /** @type {SuppressionRow|undefined} */ (this.stmt.get.get(SuppressionStore.norm(email))); }
 
   /**
+   * Suppress an address. An entry with a stronger reason stays as it is (see {@link STRENGTH}) and is
+   * returned; to weaken one, remove it first.
    * @param {{ email: string, reason: SuppressionReason, source: string, note?: string|null }} s
    * @param {number} [now]
    */
@@ -70,6 +79,11 @@ export class SuppressionStore {
     this.stmt.add.run(email, s.reason, s.source, s.note ?? null, now);
     this.stmt.softClear.run(email);
     return /** @type {SuppressionRow} */ (this.get(email));
+  }
+
+  /** Soft-bounce counters that would start over anyway. @param {number} now */
+  purge(now) {
+    return Number(this.stmt.softPurge.run(now - this.softBounceWindowMs).changes);
   }
 
   /** @param {string} email */
@@ -81,7 +95,7 @@ export class SuppressionStore {
 
   /**
    * One bounce or complaint report. Hard bounces and complaints suppress at once; soft bounces
-   * after `softBounceLimit` of them.
+   * after `softBounceLimit` of them, where a bounce longer than the window after the last starts over.
    * @param {{ type: 'bounce'|'complaint', email: string, permanent?: boolean, detail?: string }} event
    * @param {string} source
    * @param {number} [now]
@@ -93,7 +107,7 @@ export class SuppressionStore {
     return this.db.transaction(() => {
       if (event.type === 'complaint') return this.add({ email, reason: 'complaint', source, note }, now);
       if (event.permanent !== false) return this.add({ email, reason: 'hard_bounce', source, note }, now);
-      const r = /** @type {{ count: number }} */ (this.stmt.soft.get(email, now));
+      const r = /** @type {{ count: number }} */ (this.stmt.soft.get(email, now, now - this.softBounceWindowMs));
       return r.count >= this.softBounceLimit ? this.add({ email, reason: 'soft_bounce', source, note: note ?? `${r.count} soft bounces` }, now) : null;
     });
   }

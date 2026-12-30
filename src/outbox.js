@@ -1,4 +1,5 @@
 import { Cursor, Page } from '@atc-web/atc-service-core/pagination';
+import { Queue } from './queue.js';
 /** @typedef {import('./db.js').Database} Database */
 /** @typedef {import('./types.js').OutboxRow} OutboxRow */
 /** @typedef {import('./types.js').MessageRow} MessageRow */
@@ -44,7 +45,7 @@ export class Outbox {
     const iso = (/** @type {number|null} */ ms) => (ms === null ? null : new Date(ms).toISOString());
     return {
       id: row.id, keyId: row.api_key_id, channel: row.channel, status: row.status, template: payload.template, to: payload.to,
-      attempts: row.attempts, maxAttempts: row.max_attempts, lastError: row.last_error, providerId: row.provider_id,
+      attempts: row.attempts, maxAttempts: row.max_attempts, lastError: row.last_error, providerId: row.provider_id, rejected: Queue.delivery(row).rejected,
       sendAt: iso(row.send_at), createdAt: iso(row.created_at), updatedAt: iso(row.updated_at), sentAt: iso(row.sent_at),
     };
   }

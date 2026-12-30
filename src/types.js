@@ -16,7 +16,7 @@
  * @property {number} port
  * @property {string} host
  * @property {string} logLevel
- * @property {number} trustProxyHops  Reverse proxies in front of this service; 0 = none.
+ * @property {string[]} trustedProxies  Reverse proxies whose forwarding headers count (`TRUSTED_PROXIES`); [] = none.
  * @property {{ certPath: string, keyPath: string }|null} tls
  * @property {number} auditDrainMs  Budget for delivering the audit backlog at shutdown (`AUDIT_DRAIN_MS`).
  * @property {{ url: string, apiKey: string }|null} audit   Audit service to forward events to; null = off.  Serve HTTPS directly when set.
@@ -37,6 +37,7 @@
  * @property {number} rateLimitMax         Requests per minute per API key.
  * @property {string|null} bounceWebhookSecret  Signs `POST /v1/hooks/bounces`; null = the hook is off.
  * @property {number} softBounceLimit      Soft bounces before an address is suppressed.
+ * @property {number} softBounceWindowDays  A soft bounce longer than this after the last one starts the count over.
  * @property {number} dailySendLimit       Recipients per key per UTC day (0 = off), unless the key has its own.
  * @property {Record<string, number>} keyDailyLimits
  * @property {number} recipientHourlyLimit Mails per recipient per hour (0 = off).
@@ -76,6 +77,30 @@
  * @property {number|null} send_at       Requested delivery time of a scheduled message (epoch ms); null = send as soon as possible.
  * @property {string} template           Copy of `payload.template`, for the indexed list filter.
  * @property {string} recipient          Lower-cased first `to` address, for the indexed list filter.
+ * @property {number} priority           1 = transactional, claimed first; else 0.
+ * @property {string|null} delivery      JSON-encoded {@link Delivery}; null until a server answered for single recipients.
+ */
+
+/**
+ * One recipient a mail server refused.
+ * @typedef {object} RejectedRecipient
+ * @property {string} email
+ * @property {string} error
+ * @property {boolean} permanent  False = refused for now; tried again while attempts are left.
+ */
+
+/**
+ * What is settled per recipient of a message.
+ * @typedef {object} Delivery
+ * @property {string[]} accepted            Taken by the mail server: never sent to again.
+ * @property {RejectedRecipient[]} rejected
+ */
+
+/**
+ * What a channel reports for one attempt. Recipients not listed were accepted.
+ * @typedef {object} DeliveryResult
+ * @property {string|null} providerId  Null when nobody was accepted.
+ * @property {RejectedRecipient[]} rejected
  */
 
 /**
@@ -147,7 +172,7 @@
 /**
  * Minimal mail transport contract implemented by `EmailChannel` and by test doubles.
  * @typedef {object} MailTransport
- * @property {(msg: import('nodemailer').SendMailOptions) => Promise<{ messageId: string }>} sendMail
+ * @property {(msg: import('nodemailer').SendMailOptions) => Promise<{ messageId: string, rejected?: unknown[], rejectedErrors?: Error[] }>} sendMail
  * @property {() => Promise<void>} verify
  * @property {() => void} close
  */

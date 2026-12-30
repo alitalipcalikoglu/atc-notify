@@ -110,7 +110,7 @@ export const emailBody = {
 /** Suppressions, quotas, unsubscribe links, operator templates and the outbox over the queue's own database. @param {Config} config @param {Queue} queue */
 export function testPolicy(config, queue) {
   return {
-    suppressions: new SuppressionStore(queue.db, { softBounceLimit: config.softBounceLimit }),
+    suppressions: new SuppressionStore(queue.db, { softBounceLimit: config.softBounceLimit, softBounceWindowMs: config.softBounceWindowDays * 86_400_000 }),
     quota: new SendQuota(queue.db, { dailyDefault: config.dailySendLimit, perKey: config.keyDailyLimits, recipientHourly: config.recipientHourlyLimit }),
     unsubscribe: config.unsubscribe ? new UnsubscribeLinks(config.unsubscribe) : null,
     templateStore: new TemplateStore(queue.db),

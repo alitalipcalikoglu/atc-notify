@@ -49,7 +49,7 @@ npm run typecheck
 
 Callers reach the service over HTTPS with a bearer key. Two options:
 
-- Reverse proxy (nginx, Caddy) terminates TLS and forwards to `PORT`. Set `TRUST_PROXY_HOPS` to the number of proxies in front so rate limiting sees the real client address.
+- Reverse proxy (nginx, Caddy) terminates TLS and forwards to `PORT`. List the proxy in `TRUSTED_PROXIES` so rate limiting sees the real client address.
 - Native TLS: set `TLS_CERT_PATH` and `TLS_KEY_PATH` (PEM). The service then listens with HTTPS directly, TLS 1.2 minimum.
 
 Firewall the port to the hosts that call it. Give each calling service its own entry in `NOTIFY_API_KEYS` so keys can be rotated one at a time. Callers configure `NOTIFY_URL` and `NOTIFY_API_KEY` in their own environment.
@@ -62,7 +62,7 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 
 All settings come from environment variables and are validated at startup; the process exits with a clear message on a bad value. See [.env.example](.env.example) for the full list and defaults.
 
-`TRUST_PROXY_HOPS` (default `0`) is the number of reverse proxies in front of this service that append to `X-Forwarded-For`; the client address is the entry the outermost of them added, and the socket's own address when the header has fewer entries. Behind atc-gateway that is `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup.
+`TRUSTED_PROXIES` (default empty) lists the reverse proxies whose `X-Forwarded-*` headers count: addresses and CIDR ranges, IPv4 and IPv6, comma separated, no host names. From a listed peer the client is the first address in `X-Forwarded-For`, from the right, that is not listed; the forwarding headers of any other peer are ignored and its socket address counts, so the service may be reachable directly and through a proxy. Behind atc-gateway list the address the gateway connects from (`127.0.0.1,::1` on one host, the container's fixed address in a Compose network), nothing in front of it, and never a range clients connect from. An unusable entry, or a leftover `TRUST_PROXY` or `TRUST_PROXY_HOPS`, stops the start.
 
 Required: `NOTIFY_API_KEYS`, `SMTP_URL`, `SMTP_FROM`.
 
@@ -88,7 +88,7 @@ Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Error
 | GET | `/v1/messages` | List own messages (every key's for an `admin` key), newest first. Query: `status`, `template`, `to` (first recipient), `from` / `to_date` (created between), `limit` (1-100), `cursor`. |
 | GET | `/v1/messages/:id` | Delivery status. |
 | DELETE | `/v1/messages/:id` | Cancel a `scheduled` or `queued` message. `409 NOT_CANCELLABLE` for other states. |
-| POST | `/v1/messages/:id/retry` | Re-queue a `failed` message. `409` for other states. |
+| POST | `/v1/messages/:id/retry` | Re-queue a `failed` message for the recipients that have not got it. Counts against the send quotas (`429 QUOTA_EXCEEDED`). `409` for other states. |
 | POST | `/v1/messages/retry` | Bulk retry `{ status: "failed", template?, since?, limit? }` (max 500), oldest failure first; stops at the first quota hit (`stoppedByQuota`). |
 | GET | `/v1/templates` | Every template with its JSON Schema: code templates and operator templates (`source`, `version`, `overrides`). |
 | GET | `/v1/templates/:name` | One template; an operator template with `content`, `sample` and its version history. |
@@ -130,11 +130,14 @@ Every `/v1` and `/metrics` request needs `Authorization: Bearer <secret>`. Error
 - `attachments` are fetched from atc-media right before the SMTP conversation, all of them within 30 s and `MAX_ATTACHMENT_BYTES` together; a missing, deleted, disallowed or oversized file fails the message for good (`lastError` starts with `ATTACHMENT_UNAVAILABLE`).
 
 - A rolling pool keeps up to `WORKER_CONCURRENCY` messages in flight at any time — a slot freed by one finishing send is refilled immediately, not held idle until a whole claimed batch finishes (Stage 6 fix: was previously `Promise.all` over a fixed batch, so one slow send idled the rest of the pool).
-- Failures retry with exponential backoff and jitter (`BACKOFF_BASE_MS` doubling up to `BACKOFF_CAP_MS`) until `MAX_ATTEMPTS`.
-- Permanent failures stop immediately: SMTP 5xx replies other than 552.
+- Failures retry with exponential backoff and jitter (`BACKOFF_BASE_MS` doubling up to `BACKOFF_CAP_MS`) until `MAX_ATTEMPTS`: with the defaults (5 s, 1 h, 16 attempts) for 3 to 6.5 hours.
+- Permanent failures stop immediately: SMTP 5xx replies to `RCPT TO` or `DATA` other than 552. A 5xx to the login, the greeting or the sender is about the account, not the message, and is retried.
+- Recipients are settled one by one. Those the server accepted never get the message again; deferred ones (4xx) are retried alone; the message is `sent` only when every recipient was accepted, otherwise it ends `failed` with the refused ones in `rejected`.
+- Messages with `transactional: true` are claimed before all other due mail.
+- Every attempt carries the same `Message-ID`, `<message id@domain of SMTP_FROM>`.
 - A message claimed longer than `LOCK_TTL_MS` without a heartbeat (crash, or an event-loop stall long enough to miss every renewal) is reclaimed as a failed attempt — costs an attempt and follows the normal backoff/exhaustion schedule, same as any other failure (Stage 6: previously a free reset with no attempt cost). A heartbeat renews the lock every `HEARTBEAT_MS` while a send is genuinely still in flight, so an ordinary slow send never loses its lock on its own.
 - `sent`, `failed` and `cancelled` rows are deleted after `RETENTION_DAYS`; so are outbox events that long after they were delivered or given up on.
-- The `Idempotency-Key` header is unique per API key for as long as the message row lives; a repeat with the SAME channel and payload returns the original message (`200`, `Idempotent-Replayed: true`) instead of sending twice. A repeat with a DIFFERENT channel or payload is a `409 IDEMPOTENCY_MISMATCH` — the key identifies one logical send, not a slot to overwrite. Other POSTs (retry, suppressions) take the same header with the platform's 24 h replay window.
+- The `Idempotency-Key` header is unique per API key for as long as the message row lives; a repeat with the SAME channel and payload returns the original message (`200`, `Idempotent-Replayed: true`) instead of sending twice. A repeat with a DIFFERENT channel, payload or `sendAt` is a `409 IDEMPOTENCY_MISMATCH` — the key identifies one logical send, not a slot to overwrite. Other POSTs (retry, suppressions) take the same header with the platform's 24 h replay window.
 - Ids: messages are `msg_<time><random>`, the platform's one id format; every list answers `{ items, nextCursor }`.
 
 ## Code layout
@@ -161,7 +164,7 @@ Class-based; dependencies are injected through constructors, `src/application.js
 - **At-least-once delivery, not exactly-once.** If the SMTP server accepts a message but this process dies before the message's local `sent` state commits, the message is retried and the same email can reach the same inbox twice. SMTP gives no server-side dedup mechanism to attach to, so this service cannot prevent it on its own. `X-Notify-Id` (the message's own id, identical across every retry) is included in the mail headers for a downstream mail-processing pipeline that chooses to read it, but nothing in the SMTP protocol itself dedupes on it. (The `Idempotency-Key` header, above, is a separate, caller-facing concept: it dedupes repeat `POST /v1/messages` calls before a message is ever queued.)
 - API secrets are compared in constant time; every configured key is checked so timing does not reveal which one matched.
 - Rate limit per API key (`RATE_LIMIT_MAX` per minute) and send quotas that bound a stolen key: `DAILY_SEND_LIMIT` (recipients per key per UTC day, `KEY_DAILY_LIMIT=id=n` per key) and `RECIPIENT_HOURLY_LIMIT` (mails per address per hour, default 20); `429 QUOTA_EXCEEDED` with `Retry-After`.
-- Suppression list: hard bounces and complaints suppress an address at once, soft bounces after `SOFT_BOUNCE_LIMIT`; unsubscribes and manual entries too. Suppressed addresses are removed at acceptance (`422 RECIPIENTS_SUPPRESSED` when no `to` is left) and again right before sending. Transactional mail (`transactional: true`: password resets, verification, MFA and new-device notices from atc-auth, the console's sends) bypasses `unsubscribe` and `complaint` entries so an account never becomes unreachable, but still never goes to a bounced or operator-suppressed address; only `readwrite` and `admin` keys may set the flag. The bounce hook is HMAC-signed with a five-minute window; unsubscribe tokens are HMACs of the address, and a GET never unsubscribes (link scanners).
+- Suppression list: hard bounces and complaints suppress an address at once, soft bounces after `SOFT_BOUNCE_LIMIT` with at most `SOFT_BOUNCE_WINDOW_DAYS` between them; a weaker report never replaces a stronger entry; unsubscribes and manual entries too. Suppressed addresses are removed at acceptance (`422 RECIPIENTS_SUPPRESSED` when no `to` is left) and again right before sending. Transactional mail (`transactional: true`: password resets, verification, MFA and new-device notices from atc-auth, the console's sends) bypasses `unsubscribe` and `complaint` entries so an account never becomes unreachable, but still never goes to a bounced or operator-suppressed address; only `readwrite` and `admin` keys may set the flag. The bounce hook is HMAC-signed with a five-minute window; unsubscribe tokens are HMACs of the address, and a GET never unsubscribes (link scanners).
 - Template data is escaped on output; button URLs must be `http(s)`; subjects are collapsed to one line to prevent header injection. Operator templates are plain substitutions into the same layout and are rendered with their sample before they are saved, so a template that drops its button URL or renders an empty subject is refused.
 - Attachments are fetched only through `MEDIA_URL` (never a caller-supplied URL), only for files whose record passes the MIME allow list and the byte budget, with redirects refused and a 30 s bound on the whole phase. Delivery events never carry template `data`.
 - Request bodies are capped at `BODY_LIMIT` bytes; unknown fields are rejected.
@@ -197,7 +200,7 @@ PROCESS.** (See `atc-stack/docs/READINESS_TEMPLATE.md` for the class definitions
 
 Every claimed batch of messages gets a fencing token (`owner_token`) and a lease (`locked_until`,
 the same column this service always had, now fencing-checked on write too). A worker renews the
-lease every `HEARTBEAT_MS` while a send is in flight (`LOCK_TTL_MS`, default 120s; `HEARTBEAT_MS`,
+lease every `HEARTBEAT_MS` while a send is in flight (`LOCK_TTL_MS`, default 30s; `HEARTBEAT_MS`,
 default 10s — must be well under `LOCK_TTL_MS`), so a send taking longer than `LOCK_TTL_MS` never
 loses its lock on its own. If a worker crashes or hangs long enough that its lock genuinely
 expires, another worker (or the same one, restarted) reclaims the message as a failed attempt —
@@ -216,7 +219,7 @@ See [docs/READINESS.md](docs/READINESS.md) for the full contract.
 
 `atc-notify` accepts and logs whatever `X-Request-Id` a caller sends (generating one when absent) and
 also parses an inbound `traceparent` via `@atc-web/atc-service-core`'s `registerRequestContext`,
-trust-gated on `TRUST_PROXY_HOPS` (same boundary as `X-Forwarded-*`): trusted, the caller's trace-id is
+trust-gated on `TRUSTED_PROXIES` (same boundary as `X-Forwarded-*`): trusted, the caller's trace-id is
 continued with a fresh span-id; untrusted or malformed, a fresh trace is started. Both
 `traceId`/`spanId` are logged on every request line — see the platform's
 [OBSERVABILITY.md](../atc-stack/docs/OBSERVABILITY.md). Outbound SMTP sends carry

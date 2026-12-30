@@ -136,7 +136,7 @@ paths:
         **Idempotency**: the `Idempotency-Key` header, when given, scopes one logical send per API
         key for as long as the message row lives (not only 24 h as on other POSTs). Reusing a key
         with the identical channel and payload replays the original row (`200`,
-        `Idempotent-Replayed: true`); reusing it with a different channel or payload is
+        `Idempotent-Replayed: true`); reusing it with a different channel, payload or `sendAt` is
         `409 IDEMPOTENCY_MISMATCH` — the key is not a slot to overwrite.
 
         **State machine**: `[scheduled ->] queued -> processing -> sent | failed`, and
@@ -144,7 +144,11 @@ paths:
         retryable via `POST /v1/messages/{id}/retry` (full attempt-budget reset, not automatic) or in
         bulk via `POST /v1/messages/retry`. Automatic retries use exponential backoff
         with jitter (`BACKOFF_BASE_MS`, default 5000ms; `BACKOFF_CAP_MS`, default 3600000ms) up to
-        `MAX_ATTEMPTS` attempts (default 8) before a message is settled as `failed`.
+        `MAX_ATTEMPTS` attempts (default 16, together 3 to 6.5 hours) before a message is settled as `failed`. An SMTP 5xx
+        about the message itself fails it at once; a refused login, greeting or sender is retried.
+        Recipients are settled one by one: accepted ones never get the message again, deferred ones are
+        retried alone, and a message with refused recipients ends `failed` and names them in `rejected`.
+        Due `transactional` messages are sent first.
 
         **Scheduling**: `sendAt` (ISO 8601) in the future makes the message `scheduled`; the worker
         takes it at that time. At most `MAX_SCHEDULE_DAYS` (default 30) ahead, otherwise `400`. A past
@@ -432,7 +436,8 @@ paths:
         Only a message in `failed` status can be retried. On success, resets `attempts` to 0 and
         `status` to `queued` for an immediate delivery attempt (a full attempt-budget reset against
         the same `maxAttempts` the message was created with) — this is not itself counted as a
-        delivery attempt. Scoped to the caller's own API key.
+        delivery attempt. The mail goes to the recipients that have not got it; they count against the send
+        quotas again, and `429 QUOTA_EXCEEDED` leaves the message `failed`. Scoped to the caller's own API key.
       tags: [messages]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
@@ -551,7 +556,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IdempotencyKeyHeader'
       summary: Report bounces and complaints (admin key)
-      description: The same input as the signed hook, for a relay that holds an admin key. Hard bounces and complaints suppress at once; soft bounces after `SOFT_BOUNCE_LIMIT` (default 3).
+      description: The same input as the signed hook, for a relay that holds an admin key. Hard bounces and complaints suppress at once; soft bounces after `SOFT_BOUNCE_LIMIT` (default 3) with at most `SOFT_BOUNCE_WINDOW_DAYS` (default 30) between them. A weaker reason never replaces a stronger one.
       tags: [suppressions]
       requestBody:
         required: true
@@ -904,7 +909,7 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
     RateLimited:
-      description: '`RATE_LIMITED` — this API key exceeded `RATE_LIMIT_MAX` requests in the current one-minute window.'
+      description: '`RATE_LIMITED` — this API key exceeded `RATE_LIMIT_MAX` requests in the current one-minute window; on sending and on retrying one message also `QUOTA_EXCEEDED`, a send quota is used up.'
       headers:
         retry-after: { $ref: '#/components/headers/RetryAfter' }
         x-ratelimit-limit: { $ref: '#/components/headers/RateLimitLimit' }
@@ -1067,6 +1072,7 @@ components:
         - sentAt
         - sendAt
         - attachments
+        - rejected
       properties:
         id:
           type: string
@@ -1092,7 +1098,7 @@ components:
           description: Delivery attempts made so far.
         maxAttempts:
           type: integer
-          description: Attempt budget this message was created with (`MAX_ATTEMPTS`, default 8).
+          description: Attempt budget this message was created with (`MAX_ATTEMPTS`, default 16).
         nextAttemptAt:
           type: [string, 'null']
           format: date-time
@@ -1110,7 +1116,17 @@ components:
           description: Error from the most recent failed attempt, truncated to 2000 characters.
         providerId:
           type: [string, 'null']
-          description: Provider reference from the successful attempt (SMTP message id), once `status` is `sent`.
+          description: The mail's `Message-ID`, the same on every attempt, once a recipient was accepted.
+        rejected:
+          type: array
+          description: Recipients the mail server refused (`permanent`) or deferred in the last attempts; everyone else has the message.
+          items:
+            type: object
+            required: [email, error, permanent]
+            properties:
+              email: { type: string }
+              error: { type: string }
+              permanent: { type: boolean }
         createdAt:
           type: string
           format: date-time

@@ -61,7 +61,7 @@ The SQLite file lives in `/data`; keep the volume.
 
 ## TLS between servers
 
-Either terminate TLS in a reverse proxy and set `TRUST_PROXY_HOPS` to the number of proxies in front, or set `TLS_CERT_PATH`/`TLS_KEY_PATH` to serve HTTPS directly.
+Either terminate TLS in a reverse proxy and list its address in `TRUSTED_PROXIES`, or set `TLS_CERT_PATH`/`TLS_KEY_PATH` to serve HTTPS directly.
 
 ## Backups
 

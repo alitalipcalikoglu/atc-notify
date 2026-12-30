@@ -13,14 +13,16 @@ export class Channel {
   }
 
   /**
-   * Deliver one message. Resolves to a provider reference (message id, HTTP status) for the record.
+   * Deliver one message to every recipient not in `skip`. Resolves to the provider reference (message id)
+   * and the recipients that were refused; rejects when the attempt as a whole failed.
    * @abstract
    * @param {string} messageId
    * @param {P} payload
-   * @returns {Promise<string>}
+   * @param {string[]} [skip]  Recipients already settled by an earlier attempt.
+   * @returns {Promise<import('../types.js').DeliveryResult>}
    */
-  async deliver(messageId, payload) {
-    void messageId; void payload;
+  async deliver(messageId, payload, skip) {
+    void messageId; void payload; void skip;
     throw new Error('Channel.deliver must be overridden');
   }
 

@@ -77,8 +77,8 @@ test('Worker: a rolling pool refills a freed slot instead of waiting for the who
     name: 'email',
     /** @param {string} _id @param {{ to: string[] }} payload */
     deliver: (_id, payload) => (payload.to[0] === 'slow@example.com'
-      ? new Promise((resolve) => { releaseSlow = () => resolve('slow'); })
-      : Promise.resolve('fast')),
+      ? new Promise((resolve) => { releaseSlow = () => resolve({ providerId: 'slow', rejected: [] }); })
+      : Promise.resolve({ providerId: 'fast', rejected: [] })),
     isRetryable: () => true,
     verify: async () => {},
     close: () => {},

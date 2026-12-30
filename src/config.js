@@ -1,5 +1,5 @@
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
-import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustProxyHops } from '@atc-web/atc-service-core/config';
+import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
 
 /** @typedef {import('./types.js').ApiKey} ApiKey */
 
@@ -29,7 +29,7 @@ export class Config {
     this.port = values.port;
     this.host = values.host;
     this.logLevel = values.logLevel;
-    this.trustProxyHops = values.trustProxyHops;
+    this.trustedProxies = values.trustedProxies;
     this.tls = values.tls;
     this.audit = values.audit;
     this.auditDrainMs = values.auditDrainMs;
@@ -50,6 +50,7 @@ export class Config {
     this.rateLimitMax = values.rateLimitMax;
     this.bounceWebhookSecret = values.bounceWebhookSecret;
     this.softBounceLimit = values.softBounceLimit;
+    this.softBounceWindowDays = values.softBounceWindowDays;
     this.dailySendLimit = values.dailySendLimit;
     this.keyDailyLimits = values.keyDailyLimits;
     this.recipientHourlyLimit = values.recipientHourlyLimit;
@@ -99,7 +100,7 @@ export class Config {
     const backoffCapMs = r.integer('BACKOFF_CAP_MS', 3_600_000, { min: backoffBaseMs });
     // Bounded (Stage 6): ecosystem.config.cjs's kill_timeout is a static value derived from this
     // ceiling — see its comment for why an unbounded LOCK_TTL_MS would defeat that derivation.
-    const lockTtlMs = r.integer('LOCK_TTL_MS', 120_000, { min: 5_000, max: 600_000 });
+    const lockTtlMs = r.integer('LOCK_TTL_MS', 30_000, { min: 5_000, max: 600_000 });
     // Stage 6: lease ownership. heartbeatMs must stay well under lockTtlMs — a single missed
     // heartbeat (event loop stall, DB busy) must not itself be enough to lose the lock. The
     // heartbeat is what actually protects a long SMTP send (it renews the lock every heartbeatMs
@@ -131,7 +132,7 @@ export class Config {
       port: r.port('PORT', 3001),
       host: r.optional('HOST') || '0.0.0.0',
       logLevel: r.optional('LOG_LEVEL') || 'info',
-      trustProxyHops: parseTrustProxyHops(r),
+      trustedProxies: parseTrustedProxies(r),
       tls: certPath ? { certPath, keyPath } : null,
       audit: parseAudit(r),
       auditDrainMs: r.duration('AUDIT_DRAIN_MS', 5_000, { min: 0, max: 60_000 }),
@@ -141,7 +142,7 @@ export class Config {
       apiKeys,
       smtpUrl,
       smtpFrom,
-      maxAttempts: r.integer('MAX_ATTEMPTS', 8, { min: 1, max: 50 }),
+      maxAttempts: r.integer('MAX_ATTEMPTS', 16, { min: 1, max: 50 }),
       backoffBaseMs,
       backoffCapMs,
       workerConcurrency: r.integer('WORKER_CONCURRENCY', 5, { min: 1, max: 100 }),
@@ -152,6 +153,7 @@ export class Config {
       rateLimitMax: r.integer('RATE_LIMIT_MAX', 600, { min: 1 }),
       bounceWebhookSecret,
       softBounceLimit: r.integer('SOFT_BOUNCE_LIMIT', 3, { min: 1, max: 100 }),
+      softBounceWindowDays: r.integer('SOFT_BOUNCE_WINDOW_DAYS', 30, { min: 1, max: 365 }),
       dailySendLimit: r.integer('DAILY_SEND_LIMIT', 0, { min: 0 }),
       keyDailyLimits,
       recipientHourlyLimit: r.integer('RECIPIENT_HOURLY_LIMIT', 20, { min: 0 }),

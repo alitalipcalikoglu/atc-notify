@@ -1,6 +1,6 @@
 # Suppressions, bounces and unsubscribes
 
-An address on the suppression list gets no mail from this service. It gets there four ways: a hard bounce or a complaint (at once), repeated soft bounces (`SOFT_BOUNCE_LIMIT`, default 3), a one-click unsubscribe, or an operator. Managing the list needs an `admin` key (`id:secret:admin` in `NOTIFY_API_KEYS`).
+An address on the suppression list gets no mail from this service. It gets there four ways: a hard bounce or a complaint (at once), repeated soft bounces (`SOFT_BOUNCE_LIMIT`, default 3, none more than `SOFT_BOUNCE_WINDOW_DAYS`, default 30, after the one before), a one-click unsubscribe, or an operator. Managing the list needs an `admin` key (`id:secret:admin` in `NOTIFY_API_KEYS`).
 
 ## Sending to a suppressed address
 
@@ -40,6 +40,8 @@ curl -s "$NOTIFY/v1/suppressions?q=example.com&limit=50" -H "Authorization: Bear
 curl -s -X POST $NOTIFY/v1/suppressions -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{"email":"gone@example.com","note":"asked by phone"}'
 curl -s -X DELETE $NOTIFY/v1/suppressions/gone%40example.com -H "Authorization: Bearer $ADMIN"
 ```
+
+An entry keeps its strongest reason, in the order `manual`, `hard_bounce`, `soft_bounce`, `complaint`, `unsubscribe`: a complaint about an address an operator blocked does not open it for transactional mail, and adding a weaker reason answers the entry as it is. To weaken one, delete it first.
 
 The list answer carries `counts` per reason. The admin console has the same under Notify, "Suppressions".
 

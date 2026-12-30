@@ -164,7 +164,7 @@ test('migration 7: events that had used up their attempts become dead, the other
     insert.run('message.sent', '{}', 7000, 20, 6500);
     old.close();
     const db = new Database(join(dir, 'n.db'));
-    assert.equal(db.schemaVersion, 7);
+    assert.equal(db.schemaVersion, Database.MIGRATIONS.length);
     const outbox = new Outbox(db);
     assert.deepEqual([outbox.stats(), outbox.listDead({ limit: 10 }).items.map((e) => [e.seq, e.dead_at])], [{ pending: 1, dead: 1 }, [[1, 5000]]]);
     db.close();

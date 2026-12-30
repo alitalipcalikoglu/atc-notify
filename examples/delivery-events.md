@@ -16,8 +16,8 @@ Both or neither; https only unless `ALLOW_INSECURE_URLS=true`. In the API/worker
 
 | Type | When | `data` |
 |---|---|---|
-| `message.sent` | The SMTP server accepted the mail | The message view (`id`, `keyId`, `template`, `to`, `status`, `providerId`, `attempts`, `sentAt`, …) |
-| `message.failed` | The last attempt failed, or a final error (bad address, `ATTACHMENT_UNAVAILABLE`, template error) | The message view with `lastError` |
+| `message.sent` | The SMTP server accepted the mail for every recipient | The message view (`id`, `keyId`, `template`, `to`, `status`, `providerId`, `attempts`, `sentAt`, …) |
+| `message.failed` | The last attempt failed, a recipient was refused (`rejected` names them; the others have the mail), or a final error (bad address, `ATTACHMENT_UNAVAILABLE`, template error) | The message view with `lastError` |
 | `message.cancelled` | `DELETE /v1/messages/:id` | The message view |
 | `message.bounced` | A bounce report arrived (`POST /v1/suppressions/events` or the signed hook) | `{ email, permanent, detail, source, suppressed, at }` |
 
@@ -28,7 +28,7 @@ Example as a subscriber of atc-webhook-out receives it:
 ```json
 { "type": "message.sent",
   "data": { "id": "msg_…", "keyId": "shop", "channel": "email", "status": "sent", "template": "order-shipped", "to": ["ali@example.com"],
-            "attempts": 1, "maxAttempts": 8, "lastError": null, "providerId": "<a1b2@mail.example>", "sendAt": null,
+            "attempts": 1, "maxAttempts": 16, "lastError": null, "providerId": "<msg_…@mail.example>", "rejected": [], "sendAt": null,
             "createdAt": "2026-12-13T10:00:00.000Z", "updatedAt": "2026-12-13T10:00:01.200Z", "sentAt": "2026-12-13T10:00:01.200Z" } }
 ```
 

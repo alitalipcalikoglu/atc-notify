@@ -33,7 +33,7 @@ Response `202 Accepted`, header `Location: /v1/messages/<id>`:
   "to": ["ali@example.com"],
   "url": null,
   "attempts": 0,
-  "maxAttempts": 8,
+  "maxAttempts": 16,
   "nextAttemptAt": "2026-09-16T04:08:28.791Z",
   "lastError": null,
   "providerId": null,
