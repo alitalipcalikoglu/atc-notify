@@ -74,3 +74,10 @@ test('SMTP_FROM must be exactly one mailbox: the mail library sends nothing from
     assert.throws(() => loadConfig({ ...fullEnv(), SMTP_FROM: value }), ConfigError, value);
   }
 });
+
+test('SMTP_FROM: quotes around the whole value are removed, `docker run --env-file` hands them through', () => {
+  for (const quote of ['"', "'"]) {
+    assert.equal(loadConfig({ ...fullEnv(), SMTP_FROM: `${quote}Example App <no-reply@example.com>${quote}` }).smtpFrom, 'Example App <no-reply@example.com>');
+  }
+  assert.equal(loadConfig({ ...fullEnv(), SMTP_FROM: '"Shop, Inc" <a@example.com>' }).smtpFrom, '"Shop, Inc" <a@example.com>');
+});

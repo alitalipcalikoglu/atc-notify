@@ -91,7 +91,8 @@ export class Config {
     if (smtpUrl !== 'json:' && !/^smtps?:\/\//.test(smtpUrl)) {
       throw new ConfigError('SMTP_URL must start with smtp://, smtps:// or be "json:"');
     }
-    const smtpFrom = r.required('SMTP_FROM');
+    // `docker run --env-file` keeps the quotes of `SMTP_FROM="Name <user@host>"`; `node --env-file` drops them.
+    const smtpFrom = r.required('SMTP_FROM').replace(/^(["'])([^"']*)\1$/, '$2');
     if (/[\r\n]/.test(smtpFrom)) throw new ConfigError('SMTP_FROM must be a single line');
     const senders = addressparser(smtpFrom, { flatten: true });
     if (senders.length !== 1 || !senders[0].address?.includes('@')) throw new ConfigError('SMTP_FROM must be one address, as user@host or Name <user@host>');
