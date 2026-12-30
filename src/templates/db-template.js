@@ -4,6 +4,7 @@ import { EmailTemplate } from './template.js';
 /** @typedef {import('../types.js').TemplateRow} TemplateRow */
 /** @typedef {import('../types.js').TemplateContent} TemplateContent */
 /** @typedef {import('./template.js').LayoutInput} LayoutInput */
+/** @typedef {{ locale: 'tr'|'en' } & Record<string, unknown>} Data */
 
 /**
  * An operator template loaded from a `templates` row. Its strings carry `{{variable}}`
@@ -11,7 +12,7 @@ import { EmailTemplate } from './template.js';
  * `Layout` escapes every value on output, so a placeholder can never inject markup. Only strings,
  * numbers and booleans substitute; anything else (objects, arrays, missing) becomes an empty
  * string, which {@link check} reports before the template is saved.
- * @extends {EmailTemplate<{ locale: 'tr'|'en' } & Record<string, unknown>>}
+ * @extends {EmailTemplate<Data>}
  */
 export class DbTemplate extends EmailTemplate {
   static PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*)\s*\}\}/g;

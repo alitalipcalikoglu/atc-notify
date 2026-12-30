@@ -65,3 +65,12 @@ test('Config: TRUSTED_PROXIES lists the proxies whose headers count, a leftover 
   assert.deepEqual(load({ TRUSTED_PROXIES: '127.0.0.1, 10.0.0.0/24' }).trustedProxies, ['127.0.0.1', '10.0.0.0/24']);
   for (const [name, value] of [['TRUST_PROXY', 'true'], ['TRUST_PROXY', 'false'], ['TRUST_PROXY_HOPS', '1'], ['TRUST_PROXY_HOPS', '0'], ['TRUSTED_PROXIES', 'atc-gateway'], ['TRUSTED_PROXIES', '0.0.0.0/0']]) assert.throws(() => load({ [name]: value }), ConfigError);
 });
+
+test('SMTP_FROM must be exactly one mailbox: the mail library sends nothing from anything else', () => {
+  for (const value of ['a@example.com', 'Shop A.Ş. <no-reply@example.com>', 'Shop, Inc <no-reply@example.com>', 'no-reply@localhost']) {
+    assert.equal(loadConfig({ ...fullEnv(), SMTP_FROM: value }).smtpFrom, value);
+  }
+  for (const value of ['no-reply@example.com Shop', 'Shop', 'a@example.com, b@example.com']) {
+    assert.throws(() => loadConfig({ ...fullEnv(), SMTP_FROM: value }), ConfigError, value);
+  }
+});

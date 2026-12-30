@@ -1,3 +1,4 @@
+import addressparser from 'nodemailer/lib/addressparser';
 import { ApiKeyAuth as CoreApiKeyAuth } from '@atc-web/atc-service-core/auth';
 import { ConfigError, EnvReader, parseApiKeys, parseAudit, parseTrustedProxies } from '@atc-web/atc-service-core/config';
 import { WebhookOutClient } from '@atc-web/atc-service-core/events';
@@ -92,6 +93,8 @@ export class Config {
     }
     const smtpFrom = r.required('SMTP_FROM');
     if (/[\r\n]/.test(smtpFrom)) throw new ConfigError('SMTP_FROM must be a single line');
+    const senders = addressparser(smtpFrom, { flatten: true });
+    if (senders.length !== 1 || !senders[0].address?.includes('@')) throw new ConfigError('SMTP_FROM must be one address, as user@host or Name <user@host>');
 
     const certPath = r.optional('TLS_CERT_PATH');
     const keyPath = r.optional('TLS_KEY_PATH');

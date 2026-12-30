@@ -167,7 +167,8 @@ export class EmailChannel extends Channel {
 
   /**
    * A 5xx reply about this message (`RCPT TO`: bad mailbox, `DATA`: policy rejection) and errors marked
-   * `retryable: false` (a template that does not render) fail immediately; 4xx and network errors retry.
+   * `retryable: false` (a template that does not render) fail immediately, as does a recipient address the
+   * mail library cannot put in an envelope; 4xx and network errors retry.
    * 552 "exceeded storage" often clears, so it retries too. So does a 5xx reply to anything else: a refused
    * login, greeting or sender hits every message alike and ends when the operator repairs the account, so
    * giving up on it would fail the whole queue for good.
@@ -175,7 +176,9 @@ export class EmailChannel extends Channel {
    */
   isRetryable(err) {
     if (/** @type {{ retryable?: boolean }} */ (err)?.retryable === false) return false;
-    const { responseCode: code, command } = /** @type {{ responseCode?: number, command?: string }} */ (err ?? {});
+    const { responseCode: code, command, recipient } = /** @type {{ responseCode?: number, command?: string, recipient?: string }} */ (err ?? {});
+    // `API` with a recipient: nodemailer refused the address itself, before any server was asked.
+    if (command === 'API' && recipient !== undefined) return false;
     if (typeof code !== 'number') return true;
     if (EmailChannel.AUTH_CODES.has(code) || (command !== undefined && !EmailChannel.MESSAGE_COMMANDS.has(command))) return true;
     return code < 500 || code === 552;

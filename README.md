@@ -67,7 +67,8 @@ All settings come from environment variables and are validated at startup; the p
 Required: `NOTIFY_API_KEYS`, `SMTP_URL`, `SMTP_FROM`.
 
 - `NOTIFY_API_KEYS` is `id:secret[:role],…`. Each secret must be at least 32 characters. The id scopes messages: a caller only sees messages it created, except an `admin` key, which sees every key's. Roles (the platform scheme): `readwrite` (default), `read` (cannot send or retry), `write` (sends and retries, cannot list or fetch), `admin`. A key without the role gets `403 FORBIDDEN` before the body is validated. See [examples/keys-and-roles.md](examples/keys-and-roles.md).
-- `SMTP_URL` is a nodemailer connection URL such as `smtps://user:pass@host:465`. `json:` logs mails instead of sending (development).
+- `SMTP_URL` is a nodemailer connection URL such as `smtps://user:pass@host:465`. `json:` logs mails instead of sending (development). Port 465 means TLS from the start (`?secure=false` for a server that expects plain text there). The URL takes SMTP, TLS, pool, proxy and logging options only, and `false`, `no`, `off` and `0` are read as false: `?tls.rejectUnauthorized=false` really turns certificate checking off. Percent-encode `/`, `?` and `#` in the password.
+- `SMTP_FROM` is one address, `user@host` or `Name <user@host>`; anything else stops the start.
 - `TLS_CERT_PATH` / `TLS_KEY_PATH` enable native HTTPS; both or neither.
 - `AUDIT_DRAIN_MS` (default `5000`; `30s` and the other duration forms are accepted) is the shutdown budget for delivering the audit backlog. The force-exit budget is the delivery worst case (30 000 attachment fetch + 50 000 SMTP) + `WEBHOOK_OUT_TIMEOUT_MS` (when delivery events are on) + `AUDIT_DRAIN_MS` + 10 000 = 105 000 ms with the defaults; PM2's `kill_timeout` (120 000) must stay above it, see [docs/READINESS.md](docs/READINESS.md).
 - `MAX_SCHEDULE_DAYS` (default `30`): how far ahead a message's `sendAt` may lie.
