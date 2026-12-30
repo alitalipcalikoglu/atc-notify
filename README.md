@@ -49,7 +49,7 @@ npm run typecheck
 
 Callers reach the service over HTTPS with a bearer key. Two options:
 
-- Reverse proxy (nginx, Caddy) terminates TLS and forwards to `PORT`. Set `TRUST_PROXY=true` so rate limiting sees the real client address.
+- Reverse proxy (nginx, Caddy) terminates TLS and forwards to `PORT`. Set `TRUST_PROXY_HOPS` to the number of proxies in front so rate limiting sees the real client address.
 - Native TLS: set `TLS_CERT_PATH` and `TLS_KEY_PATH` (PEM). The service then listens with HTTPS directly, TLS 1.2 minimum.
 
 Firewall the port to the hosts that call it. Give each calling service its own entry in `NOTIFY_API_KEYS` so keys can be rotated one at a time. Callers configure `NOTIFY_URL` and `NOTIFY_API_KEY` in their own environment.
@@ -61,6 +61,8 @@ Scenario walkthroughs for every feature live in [examples/](examples/README.md).
 ## Configuration
 
 All settings come from environment variables and are validated at startup; the process exits with a clear message on a bad value. See [.env.example](.env.example) for the full list and defaults.
+
+`TRUST_PROXY_HOPS` (default `0`) is the number of reverse proxies in front of this service that append to `X-Forwarded-For`; the client address is the entry the outermost of them added, and the socket's own address when the header has fewer entries. Behind atc-gateway that is `1` plus the gateway's own `TRUST_PROXY_HOPS`. The former `TRUST_PROXY` is refused at startup.
 
 Required: `NOTIFY_API_KEYS`, `SMTP_URL`, `SMTP_FROM`.
 
@@ -214,7 +216,7 @@ See [docs/READINESS.md](docs/READINESS.md) for the full contract.
 
 `atc-notify` accepts and logs whatever `X-Request-Id` a caller sends (generating one when absent) and
 also parses an inbound `traceparent` via `@atc-web/atc-service-core`'s `registerRequestContext`,
-trust-gated on `TRUST_PROXY` (same boundary as `X-Forwarded-*`): trusted, the caller's trace-id is
+trust-gated on `TRUST_PROXY_HOPS` (same boundary as `X-Forwarded-*`): trusted, the caller's trace-id is
 continued with a fresh span-id; untrusted or malformed, a fresh trace is started. Both
 `traceId`/`spanId` are logged on every request line — see the platform's
 [OBSERVABILITY.md](../atc-stack/docs/OBSERVABILITY.md). Outbound SMTP sends carry

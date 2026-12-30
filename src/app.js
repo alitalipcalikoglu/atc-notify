@@ -246,12 +246,11 @@ export class NotifyApi {
     const { config } = this;
     const app = Fastify({
       ...(config.tls ? { https: { cert: readFileSync(config.tls.certPath), key: readFileSync(config.tls.keyPath), minVersion: 'TLSv1.2' } } : {}),
-      ...requestOptions({ logger: this.logger, logLevel: config.logLevel }),
-      trustProxy: config.trustProxy,
+      ...requestOptions({ trustProxyHops: config.trustProxyHops, logger: this.logger, logLevel: config.logLevel }),
       bodyLimit: config.bodyLimit,
       ajv: { customOptions: { removeAdditional: false, coerceTypes: false, discriminator: true } },
     });
-    registerRequestContext(app, { trustProxy: config.trustProxy });
+    registerRequestContext(app, { trustProxyHops: config.trustProxyHops });
     app.decorateRequest('apiKeyId', '');
     app.decorateRequest('apiKeyRole', 'readwrite');
     app.setErrorHandler(this.#errorHandler);

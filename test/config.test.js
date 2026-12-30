@@ -21,7 +21,7 @@ test('rejects malformed values', () => {
   const bad = [
     { NOTIFY_API_KEYS: 'nocolon' }, { NOTIFY_API_KEYS: 'a:short' }, { NOTIFY_API_KEYS: `a:${'x'.repeat(40)},a:${'y'.repeat(40)}` },
     { SMTP_URL: 'http://x' }, { PORT: '70000' }, { PORT: 'abc' },
-    { TRUST_PROXY: 'yes' }, { TLS_CERT_PATH: '/c.pem' }, { MAX_ATTEMPTS: '0' },
+    { TRUST_PROXY_HOPS: 'yes' }, { TLS_CERT_PATH: '/c.pem' }, { MAX_ATTEMPTS: '0' },
   ];
   for (const override of bad) assert.throws(() => loadConfig({ ...fullEnv(), ...override }), ConfigError, JSON.stringify(override));
 });
@@ -58,3 +58,10 @@ function fullEnv() {
     NOTIFY_API_KEYS: `a:${'x'.repeat(40)}`, SMTP_URL: 'json:', SMTP_FROM: 'x@y.z',
   };
 }
+
+test('Config: TRUST_PROXY_HOPS counts the proxies in front, a leftover TRUST_PROXY stops the start', () => {
+  const load = (/** @type {Record<string, string>} */ o) => testConfig(o);
+  assert.equal(load({}).trustProxyHops, 0);
+  assert.equal(load({ TRUST_PROXY_HOPS: '2' }).trustProxyHops, 2);
+  for (const [name, value] of [['TRUST_PROXY', 'true'], ['TRUST_PROXY', 'false'], ['TRUST_PROXY_HOPS', '11'], ['TRUST_PROXY_HOPS', 'true']]) assert.throws(() => load({ [name]: value }), ConfigError);
+});
