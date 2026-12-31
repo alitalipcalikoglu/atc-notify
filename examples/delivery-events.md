@@ -34,7 +34,7 @@ Example as a subscriber of atc-webhook-out receives it:
 
 ## How delivery works
 
-Each event is written to an `outbox` table in the same SQLite transaction as the state change it reports, so a crash cannot lose or invent one. Every 2 seconds the publisher posts due events to `POST /v1/events` of atc-webhook-out, oldest first, with `Idempotency-Key: atc-notify:<seq>`, so a retried push never fans out twice. A failed push backs off (1 s doubling to 10 min) and is retried up to 20 times, after which the event is marked dead; events behind it are not held up, so order is kept except around a failing event. Events are deleted `RETENTION_DAYS` after they were delivered or given up on. Without `WEBHOOK_OUT_URL` no event is written.
+Each event is written to an `outbox` table in the same SQLite transaction as the state change it reports, so a crash cannot lose or invent one. Every 2 seconds the publisher posts due events to `POST /v1/events` of atc-webhook-out, oldest first, with `Idempotency-Key: atc-notify:<event id>` (a random id stored with the event, so a restored database never repeats a key), so a retried push never fans out twice. A failed push backs off (1 s doubling to 10 min) and is retried up to 20 times, after which the event is marked dead; events behind it are not held up, so order is kept except around a failing event. Events are deleted `RETENTION_DAYS` after they were delivered or given up on. Without `WEBHOOK_OUT_URL` no event is written.
 
 `/metrics`: `notify_outbox{state="pending"}` (waiting, including backoffs) and `notify_outbox{state="dead"}` (given up). Alert on `pending` growing: atc-webhook-out is unreachable or rejecting the key.
 

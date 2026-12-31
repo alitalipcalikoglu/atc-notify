@@ -152,7 +152,7 @@ export class Database extends CoreDatabase {
     );
 
     -- Delivery status events for atc-webhook-out, written in the same transaction as the state
-    -- change and delivered later by the publisher (at-least-once; the seq is the idempotency key).
+    -- change and delivered later by the publisher (at-least-once).
     CREATE TABLE outbox (
       seq        INTEGER PRIMARY KEY AUTOINCREMENT,
       type       TEXT NOT NULL,
@@ -182,6 +182,12 @@ export class Database extends CoreDatabase {
     UPDATE messages SET priority = 1 WHERE json_extract(payload, '$.transactional') = 1;
     CREATE INDEX messages_claim ON messages (priority, next_attempt_at, created_at) WHERE status IN ('queued', 'scheduled');
     CREATE INDEX soft_bounces_last ON soft_bounces (last_at);
+    `,
+    // 9: v1.50. The idempotency key at atc-webhook-out is a random id, not the seq: a restored database
+    // hands the same seqs out again. Existing rows keep the key they may already have been sent with.
+    `
+    ALTER TABLE outbox ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
+    UPDATE outbox SET event_id = CAST(seq AS TEXT);
     `,
   ];
 }

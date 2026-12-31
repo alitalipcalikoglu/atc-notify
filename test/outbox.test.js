@@ -77,10 +77,11 @@ test('outbox: dead events are listed and requeued over the API with an admin key
   for (const bad of [{}, { all: false }, { all: true, seqs: [1] }, { seqs: [] }, { seqs: ['1'] }]) assert.equal((await requeue(bad)).statusCode, 400, JSON.stringify(bad));
 
   const [{ seq }] = rest.items;
+  const eventId = policy.outbox.listDead({ limit: 10 }).items.find((e) => e.seq === seq)?.event_id;
   assert.deepEqual((await requeue({ seqs: [seq, 999_999] })).json(), { requeued: 1 }, 'a seq that is not dead is skipped');
   /** @type {string[]} */ const keys = [];
   assert.equal(await policy.outbox.publishDue({ send: async (e) => { keys.push(e.key); } }), 1);
-  assert.deepEqual([keys, policy.outbox.stats()], [[`atc-notify:${seq}`], { pending: 0, dead: 2 }], 'the key towards atc-webhook-out is the same');
+  assert.deepEqual([keys, policy.outbox.stats()], [[`atc-notify:${eventId}`], { pending: 0, dead: 2 }], 'the key towards atc-webhook-out is the same');
   assert.deepEqual([(await requeue({ all: true })).json(), (await requeue({ all: true })).json()], [{ requeued: 2 }, { requeued: 0 }]);
   const [event] = policy.outbox.due(Date.now() + 1);
   assert.deepEqual([event.attempts, event.dead_at], [0, null], 'a full new set of attempts');
@@ -93,7 +94,8 @@ test('outbox: the service delivers under its own name', async () => {
   app.outbox.add('message.sent', { id: 'x' });
   /** @type {any[]} */ const sent = [];
   await app.outbox.publishDue({ send: async (e) => { sent.push(e); } });
-  assert.deepEqual(sent, [{ key: 'atc-notify:1', type: 'message.sent', data: { id: 'x' } }]);
+  assert.match(sent[0].key, /^atc-notify:[0-9a-f-]{36}$/);
+  assert.deepEqual(sent, [{ key: sent[0].key, type: 'message.sent', data: { id: 'x' } }]);
   app.db.close();
 });
 
@@ -111,7 +113,7 @@ class V6Database extends CoreDatabase {
   static MIGRATIONS = Database.MIGRATIONS.slice(0, 6);
 }
 
-test('migration 7: events that had used up their attempts become dead, the others stay pending', () => {
+test('migrations 7 and 9: events that had used up their attempts become dead, the others stay pending, and all keep their key', () => {
   const dir = mkdtempSync(join(tmpdir(), 'notify-mig7-'));
   try {
     const old = new V6Database(join(dir, 'n.db'));
@@ -123,7 +125,7 @@ test('migration 7: events that had used up their attempts become dead, the other
     const db = new Database(join(dir, 'n.db'));
     assert.equal(db.schemaVersion, Database.MIGRATIONS.length);
     const outbox = new Outbox(db, { source: 'atc-notify' });
-    assert.deepEqual([outbox.stats(), outbox.listDead({ limit: 10 }).items.map((e) => [e.seq, e.dead_at])], [{ pending: 1, dead: 1 }, [[1, 5000]]]);
+    assert.deepEqual([outbox.stats(), outbox.listDead({ limit: 10 }).items.map((e) => [e.seq, e.dead_at, e.event_id])], [{ pending: 1, dead: 1 }, [[1, 5000, '1']]]);
     db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

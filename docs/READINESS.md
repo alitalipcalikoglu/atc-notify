@@ -54,10 +54,10 @@ have.
 Migration mechanism: `Database.MIGRATIONS` is an ordered, append-only array of SQL strings.
 `PRAGMA user_version` tracks how many have been applied. On every open, `#migrate()` runs each
 not-yet-applied migration inside `BEGIN`/`COMMIT` (with `ROLLBACK` on error) and advances
-`user_version`. There are 8 migrations: the initial schema; the Stage 6 lease ownership (`owner_token`) and
+`user_version`. There are 9 migrations: the initial schema; the Stage 6 lease ownership (`owner_token`) and
 `worker_heartbeat` table; the Stage 6.1 `call_started_at` column; the suppression list, bounce events
 and the request hash for idempotent hooks; the platform `Idempotency-Key` table; scheduling, operator templates and
-the delivery event `outbox`; `outbox.dead_at` for events that used up their attempts (backfilled from the attempt count); and `messages.priority` and `messages.delivery` (what is settled per recipient) with the claim index `messages_claim`. Each has been applied against an existing database by the
+the delivery event `outbox`; `outbox.dead_at` for events that used up their attempts (backfilled from the attempt count); `messages.priority` and `messages.delivery` (what is settled per recipient) with the claim index `messages_claim`; and `outbox.event_id`, the random part of an event's idempotency key. Each has been applied against an existing database by the
 test suite.
 
 Fresh install: the DB file doesn't exist, `mkdirSync` creates the parent directory, migration 0
