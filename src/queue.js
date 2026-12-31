@@ -299,16 +299,18 @@ export class Queue {
    * row off `'processing'`).
    * @param {number} [now]
    * @param {string} [error]
+   * @param {(row: MessageRow) => void} [onFailed]  Called in the same transaction for a message whose last attempt this was.
    * @returns {MessageRow[]}
    */
-  reclaimExpired(now = Date.now(), error = 'lease expired') {
+  reclaimExpired(now = Date.now(), error = 'lease expired', onFailed = () => {}) {
     return this.db.transaction(() => {
       const stale = /** @type {MessageRow[]} */ (this.stmt.expiredLocks.all(now));
       return stale.map((row) => {
         const ownerToken = /** @type {string} */ (row.owner_token);
-        return row.call_started_at === null
-          ? /** @type {MessageRow} */ (this.#release(row.id, ownerToken, `${error} (never reached the delivery-attempt boundary; not counted as an attempt)`, now))
-          : /** @type {MessageRow} */ (this.markFailure(row, ownerToken, error, { now }));
+        if (row.call_started_at === null) return /** @type {MessageRow} */ (this.#release(row.id, ownerToken, `${error} (never reached the delivery-attempt boundary; not counted as an attempt)`, now));
+        const updated = /** @type {MessageRow} */ (this.markFailure(row, ownerToken, error, { now }));
+        if (updated.status === 'failed') onFailed(updated);
+        return updated;
       });
     });
   }

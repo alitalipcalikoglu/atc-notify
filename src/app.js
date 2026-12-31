@@ -459,7 +459,7 @@ export class NotifyApi {
 
   /** @param {import('./suppressions.js').SuppressionRow} r */
   static #suppressionView(r) {
-    return { email: r.email, reason: r.reason, source: r.source, note: r.note, createdAt: new Date(r.created_at).toISOString() };
+    return { email: r.email, reason: r.reason, source: r.source, note: r.note, createdAt: new Date(r.created_at).toISOString(), optOut: r.opt_out ? { reason: r.opt_out, source: r.opt_out_source, note: r.opt_out_note, at: new Date(Number(r.opt_out_at)).toISOString() } : null };
   }
 
   /** @param {{ type: 'bounce'|'complaint', email: string, permanent?: boolean, detail?: string, id?: string }[]} events @param {string} source */
@@ -468,11 +468,11 @@ export class NotifyApi {
     let suppressed = 0;
     let duplicates = 0;
     for (const e of events) {
-      // A provider retries its notifications: the same event id from the same source counts once, so one soft bounce cannot reach SOFT_BOUNCE_LIMIT by itself.
-      if (e.id !== undefined && !this.suppressions.seen(`${source}:${e.id}`, now)) { duplicates++; continue; }
-      const wasSuppressed = this.suppressions.report(e, source, now);
-      if (wasSuppressed) suppressed++;
-      if (e.type === 'bounce') this.outbox?.add('message.bounced', { email: e.email.toLowerCase(), permanent: e.permanent !== false, detail: e.detail ?? null, source, suppressed: Boolean(wasSuppressed), at: new Date(now).toISOString() }, { now });
+      const { duplicate, row } = this.suppressions.report(e, source, now, (wasSuppressed) => {
+        if (e.type === 'bounce') this.outbox?.add('message.bounced', { email: e.email.toLowerCase(), permanent: e.permanent !== false, detail: e.detail ?? null, source, suppressed: Boolean(wasSuppressed), at: new Date(now).toISOString() }, { now });
+      });
+      if (duplicate) duplicates++;
+      if (row) suppressed++;
     }
     return { received: events.length, suppressed, duplicates };
   }
@@ -510,7 +510,7 @@ export class NotifyApi {
       const email = this.unsubscribe?.verify(/** @type {{ token: string }} */ (request.params).token);
       reply.type('text/html; charset=utf-8').header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'");
       if (!email) return reply.code(404).send(unsubscribePage('Link not valid', 'This unsubscribe link is not valid.'));
-      if (!this.suppressions.get(email)) this.suppressions.add({ email, reason: 'unsubscribe', source: 'link' });
+      if (!this.suppressions.get(email)?.opt_out) this.suppressions.add({ email, reason: 'unsubscribe', source: 'link' });
       return unsubscribePage('Unsubscribed', 'This address will not get mail from this sender any more.');
     });
   }

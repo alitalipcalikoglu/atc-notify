@@ -138,7 +138,7 @@ export class Worker {
    * most `LOCK_TTL_MS`.
    */
   recover() {
-    const recovered = this.queue.reclaimExpired(this.now(), 'interrupted by restart');
+    const recovered = this.#reclaim('interrupted by restart');
     if (recovered.length) this.log.warn({ n: recovered.length }, 'recovered messages interrupted by a previous process');
   }
 
@@ -263,8 +263,14 @@ export class Worker {
 
   /** In-loop counterpart to {@link recover}: catches a message whose lock expired without a heartbeat, without waiting for a restart. */
   #reclaimStale() {
-    const recovered = this.queue.reclaimExpired(this.now(), 'lease expired');
+    const recovered = this.#reclaim('lease expired');
     if (recovered.length) this.log.warn({ n: recovered.length }, 'reclaimed messages whose lock expired without a heartbeat');
+  }
+
+  /** Take back messages with an expired lease; one that has no attempt left fails, which subscribers are told like any other failure. @param {string} error */
+  #reclaim(error) {
+    const now = this.now();
+    return this.queue.reclaimExpired(now, error, (row) => { this.outbox?.add('message.failed', MessageQueue.eventData(row), { now }); });
   }
 
   /** @param {number} now */

@@ -160,3 +160,44 @@ test('suppression list pages with the core opaque cursor; garbage, wrong-shape a
     assert.deepEqual([res.statusCode, res.json().error.code], [400, 'INVALID_CURSOR'], bad);
   }
 });
+
+test('bounce reports: one notification may name several recipients; its repetition counts for none of them', async (t) => {
+  const s = await setup();
+  t.after(() => s.app.close());
+  const events = ['a@example.com', 'b@example.com'].flatMap((email) => [{ type: 'bounce', email, id: 'n1' }, { type: 'complaint', email, id: 'n1' }]);
+  assert.deepEqual((await s.call('POST', '/v1/suppressions/events', { events }, ADMIN_KEY)).json(), { received: 4, suppressed: 4, duplicates: 0 });
+  assert.deepEqual((await s.call('POST', '/v1/suppressions/events', { events }, ADMIN_KEY)).json(), { received: 4, suppressed: 0, duplicates: 4 });
+  assert.equal(s.policy.suppressions.get('b@example.com')?.reason, 'hard_bounce');
+});
+
+test('bounce reports: when the event cannot be written nothing is, so the repetition of the notification counts', async (t) => {
+  const s = await setup();
+  t.after(() => s.app.close());
+  const event = { type: /** @type {const} */ ('bounce'), email: 'a@example.com', id: 'n2' };
+  assert.throws(() => s.policy.suppressions.report(event, 'hook', Date.now(), () => { throw new Error('disk full'); }), /disk full/);
+  assert.equal(s.policy.suppressions.get('a@example.com'), undefined);
+  assert.equal(s.policy.suppressions.report(event, 'hook').duplicate, false);
+});
+
+test('an opt-out outlives a bounce or a block on the same address, in either order', async (t) => {
+  const s = await setup();
+  t.after(() => s.app.close());
+  const url = '/v1/suppressions/reader%40example.com';
+  const at = async () => { const r = (await s.call('GET', url, undefined, ADMIN_KEY)).json().suppression; return r && [r.reason, r.optOut?.reason ?? null]; };
+  const remove = async () => (await s.call('DELETE', url, undefined, ADMIN_KEY)).statusCode;
+  const { suppressions } = s.policy;
+  suppressions.add({ email: 'reader@example.com', reason: 'unsubscribe', source: 'link' });
+  suppressions.report({ type: 'bounce', email: 'reader@example.com' }, 'hook');
+  assert.deepEqual(await at(), ['hard_bounce', 'unsubscribe']);
+  assert.equal(await remove(), 204);
+  assert.deepEqual(await at(), ['unsubscribe', 'unsubscribe'], 'the bounce is gone, the wish of the reader is not');
+  assert.deepEqual([await remove(), await at(), await remove()], [204, undefined, 404]);
+
+  suppressions.add({ email: 'reader@example.com', reason: 'manual', source: 'ops' });
+  const token = s.policy.unsubscribe?.url('reader@example.com').split('/').pop();
+  assert.equal((await s.app.inject({ method: 'POST', url: `/v1/unsubscribe/${token}` })).statusCode, 200);
+  assert.deepEqual(await at(), ['manual', 'unsubscribe'], 'an unsubscribe of a blocked address is noted');
+  suppressions.add({ email: 'reader@example.com', reason: 'complaint', source: 'hook' });
+  suppressions.add({ email: 'reader@example.com', reason: 'unsubscribe', source: 'link' });
+  assert.deepEqual(await at(), ['manual', 'complaint'], 'the stronger opt-out stays');
+});

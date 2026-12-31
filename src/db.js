@@ -189,5 +189,16 @@ export class Database extends CoreDatabase {
     ALTER TABLE outbox ADD COLUMN event_id TEXT NOT NULL DEFAULT '';
     UPDATE outbox SET event_id = CAST(seq AS TEXT);
     `,
+    // 10: v1.51. The unfiltered and by-status message lists sorted the whole table. An opt-out (an unsubscribe
+    // or a complaint) is kept beside a later bounce or block of the same address, whose removal must not undo it.
+    `
+    CREATE INDEX messages_created ON messages (created_at DESC, id DESC);
+    CREATE INDEX messages_status_created ON messages (status, created_at DESC, id DESC);
+    ALTER TABLE suppressions ADD COLUMN opt_out TEXT CHECK (opt_out IN ('unsubscribe', 'complaint'));
+    ALTER TABLE suppressions ADD COLUMN opt_out_source TEXT;
+    ALTER TABLE suppressions ADD COLUMN opt_out_note TEXT;
+    ALTER TABLE suppressions ADD COLUMN opt_out_at INTEGER;
+    UPDATE suppressions SET opt_out = reason, opt_out_source = source, opt_out_note = note, opt_out_at = created_at WHERE reason IN ('unsubscribe', 'complaint');
+    `,
   ];
 }

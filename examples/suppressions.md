@@ -43,6 +43,15 @@ curl -s -X DELETE $NOTIFY/v1/suppressions/gone%40example.com -H "Authorization: 
 
 An entry keeps its strongest reason, in the order `manual`, `hard_bounce`, `soft_bounce`, `complaint`, `unsubscribe`: a complaint about an address an operator blocked does not open it for transactional mail, and adding a weaker reason answers the entry as it is. To weaken one, delete it first.
 
+An unsubscribe or a complaint is kept behind a stronger reason, as `optOut`:
+
+```json
+{ "suppression": { "email": "reader@example.com", "reason": "hard_bounce", "source": "hook", "note": "550 5.1.1", "createdAt": "2026-12-20T08:00:00.000Z",
+                   "optOut": { "reason": "unsubscribe", "source": "link", "note": null, "at": "2026-12-01T10:00:00.000Z" } } }
+```
+
+Deleting that entry removes the bounce and leaves the unsubscribe in force, so the reader gets transactional mail again but no newsletters. A second `DELETE` removes the unsubscribe as well; do that only when the reader asked for it.
+
 The list answer carries `counts` per reason. The admin console has the same under Notify, "Suppressions".
 
 ## Bounce and complaint reports
@@ -84,4 +93,4 @@ The mail carries `List-Unsubscribe: <https://notify.example.com/v1/unsubscribe/â
 - Removing an address from the list does not reset the provider's own suppression list; check both.
 - The hook takes one neutral format. SES, SendGrid or Postmark events need a few lines of translation in a relay.
 - `unsubscribe: true` needs one recipient: one header cannot unsubscribe several people.
-- Providers retry their notifications. Send each event with the provider's `id`; a repeated `id` from the same source is ignored (`duplicates` in the response), so one soft bounce delivered three times does not reach `SOFT_BOUNCE_LIMIT`.
+- Providers retry their notifications. Send each event with the provider's `id`; a repeated `id` for the same address, event type and source is ignored (`duplicates` in the response), so one soft bounce delivered three times does not reach `SOFT_BOUNCE_LIMIT`.

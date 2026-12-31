@@ -9,6 +9,7 @@ import { Outbox } from '@atc-web/atc-service-core/outbox';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Worker } from '../src/worker.js';
 import { API_KEY, emailBody, silentLog, templates, testConfig, testEmailChannel, testPolicy, testPresence, testQueue } from './helpers.js';
 
 test('outbox: a bounce report writes message.bounced; the metrics expose the pending and dead counters; both-or-neither config', async () => {
@@ -128,4 +129,23 @@ test('migrations 7 and 9: events that had used up their attempts become dead, th
     assert.deepEqual([outbox.stats(), outbox.listDead({ limit: 10 }).items.map((e) => [e.seq, e.dead_at, e.event_id])], [{ pending: 1, dead: 1 }, [[1, 5000, '1']]]);
     db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('outbox: a message whose last attempt died with its process fails with an event, one that has attempts left without', () => {
+  const config = testConfig({ MAX_ATTEMPTS: '1' });
+  const queue = testQueue(config);
+  const { outbox } = testPolicy(config, queue);
+  let now = 1000;
+  const worker = new Worker({ queue, presence: testPresence(), channels: [], outbox, log: silentLog, now: () => now, options: { concurrency: 1, pollMs: 50, retentionDays: 30, heartbeatMs: 1000, drainMs: 1000 } });
+  const { row } = queue.enqueue({ apiKeyId: 'a', channel: 'email', payload: { ...emailBody } }, now);
+  queue.claim(1, now);
+  now += config.lockTtlMs + 1;
+  worker.recover();
+  assert.deepEqual([queue.get(row.id, null)?.status, outbox.stats().pending], ['queued', 0], 'never reached the mail server: no attempt was used');
+  const [claimed] = queue.claim(1, now);
+  queue.markCallStarted(claimed.id, String(claimed.owner_token), now);
+  now += config.lockTtlMs + 1;
+  worker.recover();
+  assert.equal(queue.get(row.id, null)?.status, 'failed');
+  assert.deepEqual(outbox.due(now + 1).map((e) => [e.type, JSON.parse(e.data).id]), [['message.failed', row.id]]);
 });

@@ -543,6 +543,7 @@ paths:
     delete:
       operationId: atc-notify.suppressions.delete
       summary: Allow mail to an address again (admin key)
+      description: Removes the entry in force. When it was a bounce or a block in front of an opt-out (`optOut`), the opt-out is in force afterwards; a second call removes that too.
       tags: [suppressions]
       responses:
         '204': { description: Removed. }
@@ -1144,13 +1145,22 @@ components:
 
     Suppression:
       type: object
-      required: [email, reason, source, note, createdAt]
+      required: [email, reason, source, note, createdAt, optOut]
       properties:
         email: { type: string, format: email }
         reason: { type: string, enum: [hard_bounce, complaint, soft_bounce, unsubscribe, manual] }
         source: { type: string, description: '`key:<id>` for API calls, `hook` for the signed bounce hook, `link` for unsubscribes.' }
         note: { type: [string, 'null'] }
         createdAt: { type: string, format: date-time }
+        optOut:
+          type: [object, 'null']
+          description: The reader's unsubscribe or complaint, also while a bounce or an operator's block is the reason in force. It takes over when that entry is deleted.
+          required: [reason, source, note, at]
+          properties:
+            reason: { type: string, enum: [unsubscribe, complaint] }
+            source: { type: string }
+            note: { type: [string, 'null'] }
+            at: { type: string, format: date-time }
 
     DeadEvent:
       type: object

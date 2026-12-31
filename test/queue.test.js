@@ -189,3 +189,11 @@ test('list paginates newest first with an opaque cursor and filters by status', 
   assert.equal(s.sent, 1);
   assert.equal(s.oldestQueuedAgeMs, 4999, 'oldest remaining queued row was enqueued at 1001');
 });
+
+test('lists across keys, with or without a status, walk an index', () => {
+  const { db } = testQueue(testConfig());
+  for (const where of ['', "WHERE status = 'sent'"]) {
+    const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM messages ${where} ORDER BY created_at DESC, id DESC LIMIT 51`).all().map((r) => String(r.detail)).join('; ');
+    assert.doesNotMatch(plan, /TEMP B-TREE/, plan);
+  }
+});

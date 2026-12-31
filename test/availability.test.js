@@ -165,19 +165,19 @@ test('a weaker report never replaces a stronger suppression', () => {
   for (const reason of /** @type {const} */ (['manual', 'hard_bounce', 'soft_bounce'])) {
     const email = `${reason}@example.com`;
     suppressions.add({ email, reason, source: 'first' });
-    assert.equal(suppressions.report({ type: 'complaint', email }, 'hook')?.reason, reason);
+    assert.equal(suppressions.report({ type: 'complaint', email }, 'hook').row?.reason, reason);
     assert.equal(suppressions.add({ email, reason: 'unsubscribe', source: 'link' }).source, 'first');
     assert.ok(blocked(email), reason);
   }
   suppressions.add({ email: 'c@example.com', reason: 'complaint', source: 'hook' });
-  assert.equal(suppressions.report({ type: 'bounce', email: 'c@example.com' }, 'hook')?.reason, 'hard_bounce', 'a stronger one does');
+  assert.equal(suppressions.report({ type: 'bounce', email: 'c@example.com' }, 'hook').row?.reason, 'hard_bounce', 'a stronger one does');
   assert.ok(blocked('c@example.com'));
 });
 
 test('soft bounces far apart do not add up, and their counters do not stay for ever', () => {
   const { queue } = testDeps(testConfig());
   const s = new SuppressionStore(queue.db, { softBounceLimit: 3, softBounceWindowMs: 30 * DAY });
-  const soft = (/** @type {number} */ day) => s.report({ type: 'bounce', permanent: false, email: 'a@example.com' }, 'hook', day * DAY);
+  const soft = (/** @type {number} */ day) => s.report({ type: 'bounce', permanent: false, email: 'a@example.com' }, 'hook', day * DAY).row;
   assert.deepEqual([soft(0), soft(200), soft(400), soft(401)], [null, null, null, null]);
   assert.equal(soft(402)?.reason, 'soft_bounce');
   s.report({ type: 'bounce', permanent: false, email: 'b@example.com' }, 'hook', 0);
