@@ -69,7 +69,7 @@ async function system(t, { smtpUrl, env = {}, log = silentLog } = {}) {
   const deps = testDeps(config);
   const recording = testEmailChannel(config);
   const channel = smtpUrl ? new EmailChannel({ templates, from: config.smtpFrom, smtpUrl }) : recording.channel;
-  const clock = { t: Date.now() + 1_000 }; // ahead of the API's own clock: what it accepts is due
+  const clock = { t: Date.now() + 60_000 }; // ahead of the API's own clock, however slowly it starts: what it accepts is due
   const worker = new Worker({
     queue: deps.queue, presence: testPresence(), channels: [channel], log, suppressions: deps.suppressions, quota: deps.quota, outbox: deps.outbox, now: () => clock.t,
     options: { concurrency: config.workerConcurrency, pollMs: 50, retentionDays: 30, heartbeatMs: 1_000, drainMs: 1_000 },
